@@ -1,0 +1,27 @@
+elasticsearch:
+  url: "https://localhost:9200"
+  basic_auth:
+    user: "elastic"
+    password: ""
+  verify_certs: false
+  timeout: 60
+
+defaults:
+  mode: file          # file | chunk
+  workers: 4
+  chunk_size: 8000
+  bulk_size: 500      # nb de docs par requête bulk ES
+  null_values:
+    - ""
+    - "null"
+    - "none"
+    - "n/a"
+    - "na"
+    - "nan"
+    - "NULL"
+    - "NONE"
+    - "N/A"
+    - "NA"
+    - "NaN"
+    - "-"
+    - "–"
