@@ -49,21 +49,47 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
     console.rule("[bold]Schrodinger Ingester — dry-run[/bold]")
     console.print(f"Analyse de [cyan]{data_path}[/cyan]...\n")
 
-    result = dryrun.run(data_path)
+    entries = list(discover(data_path))
+    if not entries:
+        console.print("[red]Aucun fichier de données trouvé.[/red]")
+        raise SystemExit(1)
 
-    if result.errors:
-        console.print(f"[yellow]⚠  {len(result.errors)} fichier(s) ignoré(s) :[/yellow]")
-        for entry, err in result.errors:
+    analyses = []
+    errors = []
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Analyse des fichiers", total=len(entries))
+
+        for entry in entries:
+            try:
+                analysis = dryrun._analyse_entry(entry)
+                analyses.append(analysis)
+            except Exception as e:
+                errors.append((entry, str(e)))
+            finally:
+                progress.advance(task)
+
+    if errors:
+        console.print(f"[yellow]⚠  {len(errors)} fichier(s) ignoré(s) :[/yellow]")
+        for entry, err in errors:
             console.print(f"   [dim]{entry.display_path}[/dim] — {err}")
         console.print()
 
-    if not result.groups:
-        console.print("[red]Aucun fichier de données trouvé.[/red]")
-        sys.exit(1)
+    groups = dryrun._group_by_structure(analyses)
+    if not groups:
+        console.print("[red]Aucun fichier exploitable trouvé.[/red]")
+        raise SystemExit(1)
 
     generated: list[Path] = []
 
-    for group in result.groups:
+    for group in groups:
         ref = group[0]
         yaml_path = dryrun.generate_yaml(group, data_path)
         generated.append(yaml_path)
@@ -75,13 +101,16 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
         _print_columns_summary(ref)
 
     console.print()
-    console.print(f"[bold]{len(generated)} schema(s) généré(s) dans[/bold] "
-                  f"[cyan]{data_path / '.schrod'}[/cyan]")
+    console.print(
+        f"[bold]{len(generated)} schema(s) généré(s) dans[/bold] "
+        f"[cyan]{data_path / '.schrod'}[/cyan]"
+    )
     console.print()
     console.print("Étapes suivantes :")
     console.print("  1. Complète les champs [yellow]À_NOMMER[/yellow] dans chaque YAML")
     console.print("  2. Définis les [yellow]dedup_fields[/yellow]")
-    console.print(f"  3. Lance : [bold]schrodinger_ingester ingest {data_path}[/bold]")
+    console.print(f"  3. Lance : [bold]python3 -m pipeline ingest {data_path}[/bold]")
+
 
 
 def _print_columns_summary(analysis: dryrun.FileAnalysis) -> None:
