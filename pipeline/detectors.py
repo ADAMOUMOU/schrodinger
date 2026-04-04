@@ -1,213 +1,146 @@
 from __future__ import annotations
-import hashlib
+
+import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 
-from elasticsearch import Elasticsearch, NotFoundError
+from charset_normalizer import from_bytes
 
-INDEX = "_sources"
+try:
+    import magic
+    HAS_MAGIC = True
+except Exception:
+    HAS_MAGIC = False
 
-MAPPING = {
-    "mappings": {
-        "properties": {
-            "path":               {"type": "keyword"},
-            "filename":           {"type": "keyword"},
-            "format":             {"type": "keyword"},
-            "encoding":           {"type": "keyword"},
-            "encoding_confidence":{"type": "float"},
-            "size_bytes":         {"type": "long"},
-            "record_count":       {"type": "long"},
-            "dataset":            {"type": "keyword"},
-            "target_index":       {"type": "keyword"},
-            "status":             {"type": "keyword"},
-            "last_offset":        {"type": "long"},
-            "archive_path":       {"type": "keyword"},
-            "inner_path":         {"type": "keyword"},
-            "ingested_at":        {"type": "date"},
-            "security_warnings":  {"type": "keyword"},
-        }
-    }
-}
+
+SAMPLE_SIZE = 65536
 
 
 @dataclass
-class SourceRecord:
-    source_id: str
-    path: str
-    filename: str
+class FileProfile:
     format: str
     encoding: str
     encoding_confidence: float
-    size_bytes: int
-    dataset: str
-    target_index: str
-    status: str               # pending | partial | done | error
-    last_offset: int          # dernière ligne traitée avec succès
-    record_count: int
-    archive_path: Optional[str]
-    inner_path: Optional[str]
-    ingested_at: Optional[str]
-    security_warnings: list[str]
+    delimiter: Optional[str] = None
+    has_header: Optional[bool] = None
+    fallback_encoding: bool = False
 
 
-class SourceRegistry:
+def detect(path: Path, file_obj: Optional[BinaryIO] = None) -> FileProfile:
+    sample = _read_sample(path, file_obj)
+    encoding, confidence, fallback = _detect_encoding(sample)
+    fmt = _detect_format(path, sample, encoding)
 
-    def __init__(self, es: Elasticsearch) -> None:
-        self.es = es
-        self._ensure_index()
+    delimiter = None
+    has_header = None
 
-    def _ensure_index(self) -> None:
-        if not self.es.indices.exists(index=INDEX):
-            self.es.indices.create(index=INDEX, body=MAPPING)
+    if fmt == "csv":
+        delimiter, has_header = _detect_csv(sample, encoding, path)
 
-    # ── source_id ─────────────────────────────────────────────────────────
+    return FileProfile(
+        format=fmt,
+        encoding=encoding,
+        encoding_confidence=confidence,
+        delimiter=delimiter,
+        has_header=has_header,
+        fallback_encoding=fallback,
+    )
 
-    @staticmethod
-    def compute_id(path: str, inner_path: Optional[str] = None) -> str:
-        key = f"{path}::{inner_path or ''}"
-        return hashlib.sha1(key.encode()).hexdigest()[:8]
 
-    # ── register ──────────────────────────────────────────────────────────
-
-    def register(
-        self,
-        *,
-        path: str,
-        filename: str,
-        fmt: str,
-        encoding: str,
-        encoding_confidence: float,
-        size_bytes: int,
-        dataset: str,
-        target_index: str,
-        archive_path: Optional[str] = None,
-        inner_path: Optional[str] = None,
-    ) -> tuple[str, bool]:
-        """
-        Enregistre une source. Retourne (source_id, already_done).
-        Si la source est déjà "done", retourne (source_id, True) sans modifier.
-        """
-        source_id = self.compute_id(path, inner_path)
-
+def _read_sample(path: Path, file_obj: Optional[BinaryIO]) -> bytes:
+    if file_obj is not None:
         try:
-            doc = self.es.get(index=INDEX, id=source_id)
-            status = doc["_source"]["status"]
-            if status == "done":
-                return source_id, True
-            # partial ou error → on repart de l'offset existant
-            return source_id, False
-        except NotFoundError:
+            sample = file_obj.read(SAMPLE_SIZE)
+            try:
+                file_obj.seek(0)
+            except Exception:
+                pass
+            if isinstance(sample, bytes):
+                return sample
+            return sample.encode("utf-8", errors="replace")
+        except Exception:
             pass
 
-        self.es.index(
-            index=INDEX,
-            id=source_id,
-            body={
-                "path":                path,
-                "filename":            filename,
-                "format":              fmt,
-                "encoding":            encoding,
-                "encoding_confidence": encoding_confidence,
-                "size_bytes":          size_bytes,
-                "record_count":        0,
-                "dataset":             dataset,
-                "target_index":        target_index,
-                "status":              "pending",
-                "last_offset":         0,
-                "archive_path":        archive_path,
-                "inner_path":          inner_path,
-                "ingested_at":         _now(),
-                "security_warnings":   [],
-            },
-        )
-        return source_id, False
+    with open(path, "rb") as f:
+        return f.read(SAMPLE_SIZE)
 
-    # ── checkpoint ────────────────────────────────────────────────────────
 
-    def checkpoint(self, source_id: str, offset: int, record_count: int) -> None:
-        """Sauvegarde la progression (appelé après chaque chunk réussi)."""
-        self.es.update(
-            index=INDEX,
-            id=source_id,
-            body={"doc": {
-                "status":       "partial",
-                "last_offset":  offset,
-                "record_count": record_count,
-            }},
-        )
+def _detect_encoding(sample: bytes) -> tuple[str, float, bool]:
+    result = from_bytes(sample).best()
+    if result is None:
+        return "utf-8", 0.0, True
 
-    def get_offset(self, source_id: str) -> int:
-        """Retourne le dernier offset sauvegardé (0 si jamais checkpointé)."""
+    encoding = (result.encoding or "utf-8").lower()
+    confidence = round(1.0 - (result.chaos or 0.0), 3)
+    fallback = confidence < 0.70
+
+    aliases = {
+        "utf_8": "utf-8",
+        "utf8": "utf-8",
+        "latin_1": "latin-1",
+        "iso8859_1": "latin-1",
+        "iso_8859_1": "latin-1",
+        "windows_1252": "cp1252",
+        "cp1252": "cp1252",
+    }
+
+    encoding = aliases.get(encoding.replace("-", "_"), encoding)
+    return encoding, confidence, fallback
+
+
+def _detect_format(path: Path, sample: bytes, encoding: str) -> str:
+    suffixes = [s.lower() for s in path.suffixes]
+
+    if ".ndjson" in suffixes or ".jsonl" in suffixes:
+        return "ndjson"
+    if ".csv" in suffixes or ".tsv" in suffixes:
+        return "csv"
+    if ".json" in suffixes:
+        return "json"
+    if ".txt" in suffixes:
+        return "txt"
+
+    if HAS_MAGIC:
         try:
-            doc = self.es.get(index=INDEX, id=source_id)
-            return doc["_source"].get("last_offset", 0)
-        except NotFoundError:
-            return 0
+            mime = magic.from_buffer(sample, mime=True)
+            if mime == "application/json":
+                return "json"
+            if mime in ("text/csv", "application/csv"):
+                return "csv"
+            if mime and mime.startswith("text/"):
+                return "txt"
+        except Exception:
+            pass
 
-    # ── état final ────────────────────────────────────────────────────────
+    try:
+        text = sample.decode(encoding, errors="replace").lstrip()
+        if text.startswith("{") or text.startswith("["):
+            return "json"
+        if "\n" in text:
+            first = text.splitlines()[0].strip()
+            if first.startswith("{") and first.endswith("}"):
+                return "ndjson"
+    except Exception:
+        pass
 
-    def mark_done(self, source_id: str, record_count: int) -> None:
-        self.es.update(
-            index=INDEX,
-            id=source_id,
-            body={"doc": {
-                "status":       "done",
-                "last_offset":  0,
-                "record_count": record_count,
-                "ingested_at":  _now(),
-            }},
-        )
-
-    def mark_error(self, source_id: str, message: str) -> None:
-        self.es.update(
-            index=INDEX,
-            id=source_id,
-            body={"doc": {
-                "status":       "error",
-                "ingested_at":  _now(),
-            }},
-        )
-        print(f"[ERROR] source {source_id} : {message}")
-
-    def add_security_warning(self, source_id: str, warning: str) -> None:
-        self.es.update(
-            index=INDEX,
-            id=source_id,
-            body={"script": {
-                "source": "ctx._source.security_warnings.add(params.w)",
-                "params": {"w": warning},
-            }},
-        )
-
-    # ── lecture ───────────────────────────────────────────────────────────
-
-    def get(self, source_id: str) -> Optional[SourceRecord]:
-        try:
-            doc = self.es.get(index=INDEX, id=source_id)
-            s = doc["_source"]
-            return SourceRecord(
-                source_id=source_id,
-                path=s["path"],
-                filename=s["filename"],
-                format=s["format"],
-                encoding=s["encoding"],
-                encoding_confidence=s["encoding_confidence"],
-                size_bytes=s["size_bytes"],
-                dataset=s["dataset"],
-                target_index=s["target_index"],
-                status=s["status"],
-                last_offset=s.get("last_offset", 0),
-                record_count=s.get("record_count", 0),
-                archive_path=s.get("archive_path"),
-                inner_path=s.get("inner_path"),
-                ingested_at=s.get("ingested_at"),
-                security_warnings=s.get("security_warnings", []),
-            )
-        except NotFoundError:
-            return None
+    return "txt"
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _detect_csv(sample: bytes, encoding: str, path: Path) -> tuple[str, Optional[bool]]:
+    text = sample.decode(encoding, errors="replace")
+    default_delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
+
+    try:
+        sniffer = csv.Sniffer()
+        dialect = sniffer.sniff(text, delimiters=",;\t|")
+        delimiter = dialect.delimiter
+    except Exception:
+        delimiter = default_delimiter
+
+    try:
+        has_header = csv.Sniffer().has_header(text)
+    except Exception:
+        has_header = None
+
+    return delimiter, has_header
