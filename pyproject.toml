@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "schrodinger-ingester"
+version = "0.1.0"
+description = "Ingestion pipeline for large datasets into Elasticsearch"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "elasticsearch>=8.0.0",
+  "charset-normalizer>=3.0.0",
+  "python-magic>=0.4.27",
+  "pybloom-live>=4.0.0",
+  "pydantic>=2.0.0",
+  "pydantic-extra-types>=2.0.0",
+  "python-dateutil>=2.8.0",
+  "rarfile>=4.0",
+  "zstandard>=0.21.0",
+  "rich>=13.0.0",
+  "click>=8.0.0",
+  "pyyaml>=6.0",
+  "ijson>=3.2.0",
+  "phonenumbers>=8.13.0",
+  "email-validator>=2.0.0"
+]
+
+[project.scripts]
+schrodinger_ingester = "pipeline.__main__:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = ["pipeline", "pipeline.*"]
