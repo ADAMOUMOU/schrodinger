@@ -1,9 +1,11 @@
 from __future__ import annotations
-import io
+
 import csv
+import io
 import json
-from collections import defaultdict
-from dataclasses import dataclass, field
+import re
+from collections import defaultdict, Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 import yaml
@@ -11,18 +13,21 @@ import yaml
 from pipeline.discovery import discover, FileEntry
 from pipeline.detectors import detect, FileProfile
 
+
 SAMPLE_ROWS = 5
-INFER_ROWS = 200   # lignes analysées pour inférer les types sémantiques
+INFER_ROWS = 200
+RAW_PATTERN_SAMPLE = 300
 
 SEMANTIC_HINTS = {
-    "email":    ["email", "mail", "courriel", "mél", "e-mail"],
-    "phone":    ["tel", "phone", "telephone", "mobile", "portable", "gsm"],
+    "email": ["email", "mail", "courriel", "mél", "e-mail"],
+    "phone": ["tel", "phone", "telephone", "mobile", "portable", "gsm"],
     "password": ["password", "mdp", "passwd", "pwd", "mot_de_passe", "hash", "pw"],
-    "address":  ["adresse", "address", "addr", "rue", "street", "voie"],
-    "username": ["username", "login", "user", "pseudo", "identifiant", "handle"],
-    "ip":       ["ip", "ip_address", "ipv4", "ipv6"],
-    "url":      ["url", "uri", "website", "site", "lien", "link"],
-    "name":     ["nom", "prenom", "name", "firstname", "lastname", "fullname"],
+    "address": ["adresse", "address", "addr", "rue", "street", "voie"],
+    "username": ["username", "login", "user", "pseudo", "identifiant", "handle", "id"],
+    "ip": ["ip", "ip_address", "ipv4", "ipv6"],
+    "url": ["url", "uri", "website", "site", "lien", "link"],
+    "name": ["nom", "prenom", "name", "firstname", "lastname", "fullname"],
+    "country": ["country", "pays", "nation"],
 }
 
 HASH_PATTERNS_QUICK = [
@@ -36,14 +41,14 @@ HASH_PATTERNS_QUICK = [
 
 @dataclass
 class ColumnInfo:
-    name: str                          # col_0 si pas de header
-    source_column: Optional[int]       # index si pas de header
-    inferred_type: str                 # string | integer | float | date | boolean
+    name: str
+    source_column: Optional[int]
+    inferred_type: str
     inferred_semantic: Optional[str]
-    semantic_confidence: float         # 0.0 → 1.0
+    semantic_confidence: float
     sample_values: list[str]
     has_nulls: bool
-    is_divergent: bool = False         # présent dans certains fichiers seulement
+    is_divergent: bool = False
 
 
 @dataclass
@@ -53,12 +58,14 @@ class FileAnalysis:
     columns: list[ColumnInfo]
     row_count_sample: int
     error: Optional[str] = None
+    raw_preview_lines: list[str] = None
+    detected_pattern: Optional[dict] = None
 
 
 @dataclass
 class DryRunResult:
     data_path: Path
-    groups: list[list[FileAnalysis]]   # fichiers groupés par structure identique
+    groups: list[list[FileAnalysis]]
     errors: list[tuple[FileEntry, str]]
 
 
@@ -69,7 +76,7 @@ def run(data_path: Path) -> DryRunResult:
 
     for entry in entries:
         try:
-            analysis = _analyse_entry(entry)
+            analysis = _analyse_entry(entry, data_path=data_path)
             analyses.append(analysis)
         except Exception as e:
             errors.append((entry, str(e)))
@@ -83,7 +90,6 @@ def generate_yaml(
     data_path: Path,
     output_path: Optional[Path] = None,
 ) -> Path:
-    """Génère un YAML pour un groupe de fichiers à structure identique."""
     ref = analyses[0]
     schrod_dir = data_path / ".schrod"
     schrod_dir.mkdir(exist_ok=True)
@@ -91,12 +97,12 @@ def generate_yaml(
     stem = Path(ref.entry.real_name).stem
     yaml_path = output_path or (schrod_dir / f"{stem}.yaml")
 
-    # évite d'écraser un YAML existant
+    existing_yaml = None
     if yaml_path.exists():
-        backup = yaml_path.with_suffix(".yaml.bak")
-        yaml_path.rename(backup)
+        with open(yaml_path, encoding="utf-8") as f:
+            existing_yaml = yaml.safe_load(f) or {}
 
-    content = _build_yaml_content(ref, analyses)
+    content = _build_yaml_content(ref, analyses, existing_yaml=existing_yaml)
 
     with open(yaml_path, "w", encoding="utf-8") as f:
         f.write(content)
@@ -104,29 +110,57 @@ def generate_yaml(
     return yaml_path
 
 
-# ── Analyse d'un fichier ──────────────────────────────────────────────────
-
-def _analyse_entry(entry: FileEntry) -> FileAnalysis:
-    file_obj = entry.open()
+def _analyse_entry(entry: FileEntry, data_path: Optional[Path] = None) -> FileAnalysis:
+    file_obj = None
     try:
+        file_obj = entry.open()
         profile = detect(entry.path, file_obj)
 
-        # ré-ouvre après detect (seek pas toujours possible sur streams)
-        file_obj.close()
+        try:
+            file_obj.close()
+        except Exception:
+            pass
+
         file_obj = entry.open()
 
+        if profile.format == "txt":
+            columns, row_count, raw_lines = _extract_txt_lite(file_obj, profile)
+            existing_yaml = None
+            if data_path:
+                yaml_candidate = (data_path / ".schrod" / f"{Path(entry.real_name).stem}.yaml")
+                if yaml_candidate.exists():
+                    with open(yaml_candidate, encoding="utf-8") as f:
+                        existing_yaml = yaml.safe_load(f) or {}
+
+            parser = (existing_yaml or {}).get("raw_parser")
+            pattern = _detect_or_apply_raw_pattern(raw_lines, parser)
+            if pattern:
+                parsed_columns = _build_columns_from_parsed_preview(pattern["parsed_rows"])
+                columns = parsed_columns
+            return FileAnalysis(
+                entry=entry,
+                profile=profile,
+                columns=columns,
+                row_count_sample=row_count,
+                raw_preview_lines=raw_lines,
+                detected_pattern=pattern,
+            )
+
         columns, row_count = _extract_columns(file_obj, profile)
+
         return FileAnalysis(
             entry=entry,
             profile=profile,
             columns=columns,
             row_count_sample=row_count,
         )
+
     finally:
-        try:
-            file_obj.close()
-        except Exception:
-            pass
+        if file_obj is not None:
+            try:
+                file_obj.close()
+            except Exception:
+                pass
 
 
 def _extract_columns(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int]:
@@ -135,7 +169,8 @@ def _extract_columns(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], 
     if profile.format in ("json", "ndjson"):
         return _extract_json(file_obj, profile)
     if profile.format == "txt":
-        return _extract_txt(file_obj, profile)
+        cols, count, _ = _extract_txt_lite(file_obj, profile)
+        return cols, count
     return [], 0
 
 
@@ -166,16 +201,8 @@ def _extract_csv(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int]
 
     columns = []
     for i, header in enumerate(headers):
-        values = [
-            row[i].strip() if i < len(row) else ""
-            for row in rows
-        ]
-        col = _infer_column(
-            name=header,
-            source_column=source_columns[i],
-            values=values,
-        )
-        columns.append(col)
+        values = [row[i].strip() if i < len(row) else "" for row in rows]
+        columns.append(_infer_column(header, source_columns[i], values))
 
     return columns, len(rows)
 
@@ -186,57 +213,56 @@ def _extract_json(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int
         content = content.decode(profile.encoding, errors="replace")
 
     try:
-        data = json.loads(content.strip().split("\n")[0]) if profile.format == "ndjson" else json.loads(content)
-    except json.JSONDecodeError:
-        return [], 0
-
-    if isinstance(data, list):
-        rows = data[:INFER_ROWS]
-    elif isinstance(data, dict):
-        rows = [data]
-    else:
+        if profile.format == "ndjson":
+            rows = []
+            for line in content.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                rows.append(json.loads(line))
+                if len(rows) >= INFER_ROWS:
+                    break
+        else:
+            data = json.loads(content)
+            rows = data[:INFER_ROWS] if isinstance(data, list) else [data]
+    except Exception:
         return [], 0
 
     all_keys: dict[str, list[str]] = defaultdict(list)
     for row in rows:
         if isinstance(row, dict):
             for k, v in row.items():
-                all_keys[k].append(str(v) if v is not None else "")
+                all_keys[k].append("" if v is None else str(v))
 
-    columns = [
-        _infer_column(name=k, source_column=None, values=v)
-        for k, v in all_keys.items()
-    ]
+    columns = [_infer_column(k, None, v) for k, v in all_keys.items()]
     return columns, len(rows)
 
 
-def _extract_txt(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int]:
+def _extract_txt_lite(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int, list[str]]:
     if isinstance(file_obj.read(0), bytes):
         file_obj = io.TextIOWrapper(file_obj, encoding=profile.encoding, errors="replace")
 
     lines = []
-    for line in file_obj:
-        lines.append(line.strip())
-        if len(lines) >= INFER_ROWS:
+    max_lines = RAW_PATTERN_SAMPLE
+    max_chars = 4000
+
+    for i, line in enumerate(file_obj):
+        if i >= max_lines:
             break
+        line = line.rstrip("\n\r")
+        if not line:
+            continue
+        lines.append(line[:max_chars])
 
     col = _infer_column(name="line", source_column=None, values=lines)
-    return [col], len(lines)
+    return [col], len(lines), lines
 
 
-# ── Inférence ─────────────────────────────────────────────────────────────
-
-def _infer_column(
-    name: str,
-    source_column: Optional[int],
-    values: list[str],
-) -> ColumnInfo:
+def _infer_column(name: str, source_column: Optional[int], values: list[str]) -> ColumnInfo:
     non_null = [v for v in values if v]
     has_nulls = len(non_null) < len(values)
-
     semantic, confidence = _infer_semantic(name, non_null)
     inferred_type = _infer_type(non_null)
-
     sample = [v for v in non_null[:SAMPLE_ROWS]]
 
     return ColumnInfo(
@@ -253,7 +279,6 @@ def _infer_column(
 def _infer_semantic(name: str, values: list[str]) -> tuple[Optional[str], float]:
     name_lower = name.lower()
 
-    # hint par nom de colonne
     for semantic, hints in SEMANTIC_HINTS.items():
         if any(h in name_lower for h in hints):
             return semantic, 1.0
@@ -261,33 +286,33 @@ def _infer_semantic(name: str, values: list[str]) -> tuple[Optional[str], float]
     if not values:
         return None, 0.0
 
-    # détection par contenu
     sample = values[:INFER_ROWS]
     n = len(sample)
 
-    # email
-    import re
     email_count = sum(1 for v in sample if re.match(r"[^@]+@[^@]+\.[^@]+", v))
     if email_count / n > 0.7:
         return "email", round(email_count / n, 2)
 
-    # hash (password)
-    hash_count = sum(
-        1 for v in sample
-        if any(re.match(p, v) for p, _ in HASH_PATTERNS_QUICK)
-    )
+    hash_count = sum(1 for v in sample if any(re.match(p, v) for p, _ in HASH_PATTERNS_QUICK))
     if hash_count / n > 0.7:
         return "password", round(hash_count / n, 2)
 
-    # ip
     ip_count = sum(1 for v in sample if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", v))
     if ip_count / n > 0.7:
         return "ip", round(ip_count / n, 2)
 
-    # url
     url_count = sum(1 for v in sample if re.match(r"^https?://", v))
     if url_count / n > 0.7:
         return "url", round(url_count / n, 2)
+
+    phone_count = sum(1 for v in sample if re.match(r"^\+?\d[\d\s().-]{6,}$", v))
+    if phone_count / n > 0.7:
+        return "phone", round(phone_count / n, 2)
+
+    if n > 0:
+        alpha_count = sum(1 for v in sample if re.search(r"[A-Za-zÀ-ÿ؀-ۿ]", v))
+        if alpha_count / n > 0.7:
+            return "name", round(alpha_count / n, 2)
 
     return None, 0.0
 
@@ -295,10 +320,10 @@ def _infer_semantic(name: str, values: list[str]) -> tuple[Optional[str], float]
 def _infer_type(values: list[str]) -> str:
     if not values:
         return "string"
-    sample = values[:INFER_ROWS]
 
+    sample = values[:INFER_ROWS]
     int_count = float_count = date_count = bool_count = 0
-    import re
+
     for v in sample:
         try:
             int(v.replace(" ", ""))
@@ -306,30 +331,34 @@ def _infer_type(values: list[str]) -> str:
             continue
         except ValueError:
             pass
+
         try:
             float(v.replace(",", ".").replace(" ", ""))
             float_count += 1
             continue
         except ValueError:
             pass
+
         if v.lower() in ("true", "false", "oui", "non", "1", "0"):
             bool_count += 1
             continue
+
         if re.match(r"\d{1,4}[-/\.]\d{1,2}[-/\.]\d{2,4}", v):
             date_count += 1
 
     n = len(sample)
-    if int_count / n > 0.8:   return "integer"
-    if float_count / n > 0.8: return "float"
-    if bool_count / n > 0.8:  return "boolean"
-    if date_count / n > 0.7:  return "date"
+    if int_count / n > 0.8:
+        return "integer"
+    if float_count / n > 0.8:
+        return "float"
+    if bool_count / n > 0.8:
+        return "boolean"
+    if date_count / n > 0.7:
+        return "date"
     return "string"
 
 
-# ── Groupement par structure ──────────────────────────────────────────────
-
 def _group_by_structure(analyses: list[FileAnalysis]) -> list[list[FileAnalysis]]:
-    """Groupe les fichiers ayant les mêmes colonnes."""
     groups: dict[tuple, list[FileAnalysis]] = defaultdict(list)
     for a in analyses:
         key = tuple(c.name for c in a.columns)
@@ -337,134 +366,288 @@ def _group_by_structure(analyses: list[FileAnalysis]) -> list[list[FileAnalysis]
     return list(groups.values())
 
 
-# ── Génération du YAML ────────────────────────────────────────────────────
+def _detect_or_apply_raw_pattern(lines: list[str], parser: Optional[dict]) -> Optional[dict]:
+    if parser:
+        return _apply_declared_parser(lines, parser)
+    return _auto_detect_raw_pattern(lines)
 
-def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis]) -> str:
-    sources_comment = "\n".join(
-        f"# - {a.entry.display_path}" for a in all_analyses[:5]
-    )
+
+def _apply_declared_parser(lines: list[str], parser: dict) -> Optional[dict]:
+    mode = parser.get("mode")
+    source_field = parser.get("source_field", "line")
+
+    if mode == "delimiter":
+        delimiter = parser.get("delimiter")
+        columns = parser.get("columns") or []
+        max_splits = parser.get("max_splits")
+        parsed_rows = []
+
+        for line in lines[:RAW_PATTERN_SAMPLE]:
+            parts = line.split(delimiter, max_splits if max_splits is not None else -1)
+            if len(parts) < len(columns):
+                parts += [""] * (len(columns) - len(parts))
+            elif len(parts) > len(columns):
+                parts = parts[:len(columns)]
+            parsed_rows.append(dict(zip(columns, parts)))
+
+        return {
+            "mode": "delimiter",
+            "source_field": source_field,
+            "delimiter": delimiter,
+            "columns": columns,
+            "parsed_rows": parsed_rows,
+            "confidence": 1.0,
+        }
+
+    if mode == "regex":
+        pattern = parser.get("pattern")
+        compiled = re.compile(pattern)
+        parsed_rows = []
+        columns = []
+
+        for line in lines[:RAW_PATTERN_SAMPLE]:
+            m = compiled.match(line)
+            if not m:
+                continue
+            row = m.groupdict()
+            if row:
+                parsed_rows.append(row)
+                if not columns:
+                    columns = list(row.keys())
+
+        if not parsed_rows:
+            return None
+
+        return {
+            "mode": "regex",
+            "source_field": source_field,
+            "pattern": pattern,
+            "columns": columns,
+            "parsed_rows": parsed_rows,
+            "confidence": 1.0,
+        }
+
+    return None
+
+
+def _auto_detect_raw_pattern(lines: list[str]) -> Optional[dict]:
+    if not lines:
+        return None
+
+    candidates = [":", ";", "|", "\t", ","]
+    best = None
+
+    for delim in candidates:
+        counts = [line.count(delim) for line in lines[:RAW_PATTERN_SAMPLE] if delim in line]
+        if not counts:
+            continue
+
+        coverage = len(counts) / min(len(lines), RAW_PATTERN_SAMPLE)
+        common = Counter(counts).most_common(1)
+        if not common:
+            continue
+
+        most_common_count, most_common_freq = common[0]
+        stability = most_common_freq / len(counts)
+
+        if most_common_count < 1:
+            continue
+
+        columns_count = most_common_count + 1
+        confidence = round((coverage * 0.5) + (stability * 0.5), 3)
+
+        if coverage >= 0.85 and stability >= 0.85:
+            parsed_rows = []
+            columns = [f"part_{i+1}" for i in range(columns_count)]
+            for line in lines[:RAW_PATTERN_SAMPLE]:
+                parts = line.split(delim, most_common_count)
+                if len(parts) < columns_count:
+                    parts += [""] * (columns_count - len(parts))
+                elif len(parts) > columns_count:
+                    parts = parts[:columns_count]
+                parsed_rows.append(dict(zip(columns, parts)))
+
+            candidate = {
+                "mode": "delimiter",
+                "source_field": "line",
+                "delimiter": delim,
+                "columns": columns,
+                "max_splits": most_common_count,
+                "parsed_rows": parsed_rows,
+                "confidence": confidence,
+            }
+
+            if best is None or candidate["confidence"] > best["confidence"]:
+                best = candidate
+
+    return best
+
+
+def _build_columns_from_parsed_preview(parsed_rows: list[dict]) -> list[ColumnInfo]:
+    values_by_col = defaultdict(list)
+    for row in parsed_rows:
+        for k, v in row.items():
+            values_by_col[k].append(v)
+
+    columns = []
+    for k, values in values_by_col.items():
+        columns.append(_infer_column(k, None, values))
+    return columns
+
+
+def _build_dense_preview(parsed_rows: list[dict], columns: list[str], max_rows: int = 3) -> list[list[str]]:
+    non_empty_per_col = {col: [] for col in columns}
+
+    for row in parsed_rows:
+        for col in columns:
+            val = row.get(col, "")
+            if val not in ("", None) and val not in non_empty_per_col[col]:
+                non_empty_per_col[col].append(str(val))
+
+    result = []
+    for i in range(max_rows):
+        line = []
+        has_value = False
+        for col in columns:
+            vals = non_empty_per_col[col]
+            if i < len(vals):
+                line.append(vals[i])
+                has_value = True
+            else:
+                line.append("")
+        if has_value:
+            result.append(line)
+
+    return result
+
+
+def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], existing_yaml: Optional[dict] = None) -> str:
+    sources_comment = "\n".join(f"# - {a.entry.display_path}" for a in all_analyses[:5])
     if len(all_analyses) > 5:
         sources_comment += f"\n# ... et {len(all_analyses) - 5} autres"
 
-    has_header = ref.profile.has_header
-    delimiter = ref.profile.delimiter
-    encoding = ref.profile.encoding
-    confidence = ref.profile.encoding_confidence
-
-    encoding_comment = ""
-    if ref.profile.fallback_encoding:
-        encoding_comment = f"  # ⚠ confiance faible ({confidence:.0%}) — vérifier"
-
-    # détecte les colonnes divergentes entre fichiers
-    all_col_sets = [set(c.name for c in a.columns) for a in all_analyses]
-    common_cols = set.intersection(*all_col_sets) if all_col_sets else set()
-    all_cols = set.union(*all_col_sets) if all_col_sets else set()
-    divergent = all_cols - common_cols
-    for col in ref.columns:
-        if col.name in divergent:
-            col.is_divergent = True
-
     lines = [
-        f"# ⚠ GÉNÉRÉ PAR DRY-RUN — À COMPLÉTER AVANT UTILISATION",
+        "# ⚠ GÉNÉRÉ PAR DRY-RUN — À COMPLÉTER AVANT UTILISATION",
         f"# Fichiers analysés : {len(all_analyses)}",
-        f"{sources_comment}",
-        f"",
-        f"dataset: À_NOMMER",
-        f"target_index: À_NOMMER",
-        f"",
-        f"performance:",
-        f"  mode: file            # file | chunk",
-        f"  workers: 4",
-        f"  chunk_size: 8000",
-        f"  extra_nulls: []",
-        f"",
-        f"dedup_fields: []        # ✏ OBLIGATOIRE — ex: [email, phone]",
-        f"",
-        f"validation:",
-        f"  enabled: false",
-        f"  mode: soft            # soft | hard",
-        f"",
+        sources_comment,
+        "",
+        f"dataset: {(existing_yaml or {}).get('dataset', 'À_NOMMER')}",
+        f"target_index: {(existing_yaml or {}).get('target_index', 'À_NOMMER')}",
+        "",
+        "performance:",
+        f"  mode: {(existing_yaml or {}).get('performance', {}).get('mode', 'file')}            # file | chunk",
+        f"  workers: {(existing_yaml or {}).get('performance', {}).get('workers', 4)}",
+        f"  chunk_size: {(existing_yaml or {}).get('performance', {}).get('chunk_size', 8000)}",
+        f"  bulk_size: {(existing_yaml or {}).get('performance', {}).get('bulk_size', 500)}",
+        f"  extra_nulls: {(existing_yaml or {}).get('performance', {}).get('extra_nulls', [])}",
+        "",
+        f"dedup_fields: {(existing_yaml or {}).get('dedup_fields', [])}        # ✏ ex: [email, phone]",
+        "",
+        "validation:",
+        f"  enabled: {(existing_yaml or {}).get('validation', {}).get('enabled', False)}",
+        f"  mode: {(existing_yaml or {}).get('validation', {}).get('mode', 'soft')}            # soft | hard",
+        "",
     ]
 
     if ref.profile.format == "csv":
         lines += [
-            f"csv_options:",
-            f"  has_header: {'true' if has_header else 'false'}",
-            f"  delimiter: \"{delimiter or ','}\"",
-            f"  encoding: {encoding}{encoding_comment}",
-            f"",
+            "csv_options:",
+            f"  has_header: {'true' if ref.profile.has_header else 'false'}",
+            f"  delimiter: \"{ref.profile.delimiter or ','}\"",
+            f"  encoding: {ref.profile.encoding}",
+            "",
         ]
 
-    lines += [
-        f"field_mapping:",
-        f"",
-    ]
+    pattern = ref.detected_pattern
+    existing_raw_parser = (existing_yaml or {}).get("raw_parser")
+
+    if pattern or existing_raw_parser:
+        active = pattern if pattern else _apply_declared_parser(ref.raw_preview_lines or [], existing_raw_parser)
+        if active:
+            columns = active["columns"]
+            lines += ["raw_parser:"]
+            lines += [f"  source_field: {(existing_raw_parser or {}).get('source_field', active.get('source_field', 'line'))}"]
+            lines += [f"  mode: {active['mode']}"]
+
+            if active["mode"] == "delimiter":
+                lines += [f"  delimiter: \"{active['delimiter']}\""]
+                lines += [f"  max_splits: {active.get('max_splits', len(columns)-1)}"]
+
+            if active["mode"] == "regex":
+                pattern_value = (existing_raw_parser or {}).get("pattern", active["pattern"])
+                lines += [f"  pattern: '{pattern_value}'"]
+
+            lines += ["  columns:"]
+            for col in (existing_raw_parser or {}).get("columns", columns):
+                lines += [f"    - {col}"]
+
+            keep_original = (existing_raw_parser or {}).get("keep_original", True)
+            target_original = (existing_raw_parser or {}).get("target_original", "raw_line")
+            lines += [f"  keep_original: {str(keep_original).lower()}"]
+            lines += [f"  target_original: {target_original}"]
+            lines += [""]
+
+            preview_columns = (existing_raw_parser or {}).get("columns", columns)
+            parsed_rows = active["parsed_rows"]
+            dense_preview = _build_dense_preview(parsed_rows, preview_columns, max_rows=3)
+
+            lines += ["# Aperçu après parsing :"]
+            header = " | ".join(preview_columns)
+            lines += [f"# {header}"]
+            for row in dense_preview:
+                lines += [f"# {' | '.join(row)}"]
+            lines += [""]
+
+    lines += ["field_mapping:", ""]
 
     for col in ref.columns:
-        divergent_note = ""
-        if col.is_divergent:
-            present_in = [a.entry.display_path for a in all_analyses if any(c.name == col.name for c in a.columns)]
-            divergent_note = f"  # ⚠ présent dans {len(present_in)}/{len(all_analyses)} fichiers"
-
-        source_key = col.name
-        lines.append(f"  {source_key}:{divergent_note}")
-
-        if col.source_column is not None:
-            lines.append(f"    source_column: {col.source_column}")
-
-        lines.append(f"    target: À_NOMMER")
-        lines.append(f"    type: {col.inferred_type}")
+        lines += [f"  {col.name}:"]
+        lines += [f"    target: {col.name}"]
+        lines += [f"    type: {col.inferred_type}"]
 
         if col.inferred_semantic:
-            conf_str = f"  # inféré — {col.semantic_confidence:.0%} des valeurs"
-            lines.append(f"    semantic: {col.inferred_semantic}{conf_str}")
+            lines += [f"    semantic: {col.inferred_semantic}    # inféré — {col.semantic_confidence:.0%}"]
         else:
-            lines.append(f"    semantic: ~")
+            lines += ["    semantic: ~"]
 
-        # es_type par défaut selon semantic
-        es_type = _default_es_type(col)
-        lines.append(f"    es_type: {es_type}")
-
-        if col.inferred_semantic == "password":
-            lines.append(f"    on_plaintext: reject  # ✏ reject | warn | hash_sha256 | allow")
-
-        if col.inferred_semantic == "phone":
-            lines.append(f"    default_region: \"FR\"")
-
-        lines.append(f"    required: false")
-
-        if col.has_nulls:
-            lines.append(f"    # ⚠ valeurs nulles détectées dans l'échantillon")
+        lines += [f"    es_type: {_default_es_type(col)}"]
+        lines += ["    required: false"]
 
         if col.sample_values:
-            samples = ", ".join(f'"{v[:30]}"' for v in col.sample_values[:3])
-            lines.append(f"    # exemples : {samples}")
+            lines += ["    # Exemples :"]
+            for ex in col.sample_values[:3]:
+                safe = str(ex).replace("\n", " ")[:80]
+                lines += [f"    # - {safe}"]
 
-        lines.append(f"    # skip: true")
-        lines.append(f"")
+        if col.has_nulls:
+            lines += ["    # ⚠ valeurs vides observées"]
+
+        lines += [""]
 
     return "\n".join(lines)
 
 
 def _default_es_type(col: ColumnInfo) -> str:
     semantic_map = {
-        "email":    "keyword",
+        "email": "keyword",
         "password": "password",
-        "phone":    "keyword",
+        "phone": "keyword",
         "username": "keyword",
-        "name":     "name",
-        "address":  "address",
-        "ip":       "ip",
-        "url":      "url",
+        "name": "name",
+        "address": "address",
+        "ip": "ip",
+        "url": "url",
+        "country": "keyword",
     }
+
     if col.inferred_semantic in semantic_map:
         return semantic_map[col.inferred_semantic]
 
     type_map = {
         "integer": "integer",
-        "float":   "float",
+        "float": "float",
         "boolean": "boolean",
-        "date":    "date",
-        "string":  "keyword",
+        "date": "date",
+        "string": "keyword",
     }
     return type_map.get(col.inferred_type, "keyword")

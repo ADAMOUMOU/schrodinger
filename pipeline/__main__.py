@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -11,7 +12,6 @@ from rich.progress import (
     TextColumn, TimeElapsedColumn, TaskID,
 )
 from rich.table import Table
-from rich import print as rprint
 
 from pipeline.config import load_config, AppConfig
 from pipeline.discovery import discover, FileEntry
@@ -25,13 +25,8 @@ from pipeline.indexer import Indexer
 from pipeline.routing import Router, NoIndexResolved
 from pipeline import dryrun
 
-from pipeline.graphics import LOGO_LIST
-import random
-
 console = Console()
 
-
-# ── CLI ───────────────────────────────────────────────────────────────────
 
 @click.group()
 def cli():
@@ -39,13 +34,10 @@ def cli():
     pass
 
 
-# ── dry-run ───────────────────────────────────────────────────────────────
-
 @cli.command("dry-run")
 @click.argument("data_path", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
 def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
-    """Analyse un dossier et génère les schemas YAML dans data_path/.schrod/"""
     console.rule("[bold]Schrodinger Ingester — dry-run[/bold]")
     console.print(f"Analyse de [cyan]{data_path}[/cyan]...\n")
 
@@ -69,7 +61,7 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
 
         for entry in entries:
             try:
-                analysis = dryrun._analyse_entry(entry)
+                analysis = dryrun._analyse_entry(entry, data_path=data_path)
                 analyses.append(analysis)
             except Exception as e:
                 errors.append((entry, str(e)))
@@ -77,7 +69,7 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
                 progress.advance(task)
 
     if errors:
-        console.print(f"[yellow]⚠  {len(errors)} fichier(s) ignoré(s) :[/yellow]")
+        console.print(f"[yellow]⚠ {len(errors)} fichier(s) ignoré(s) :[/yellow]")
         for entry, err in errors:
             console.print(f"   [dim]{entry.display_path}[/dim] — {err}")
         console.print()
@@ -107,10 +99,10 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
     )
     console.print()
     console.print("Étapes suivantes :")
-    console.print("  1. Complète les champs [yellow]À_NOMMER[/yellow] dans chaque YAML")
-    console.print("  2. Définis les [yellow]dedup_fields[/yellow]")
-    console.print(f"  3. Lance : [bold]python3 -m pipeline ingest {data_path}[/bold]")
-
+    console.print("  1. Vérifie ou ajuste raw_parser si proposé")
+    console.print("  2. Complète dataset / target_index / dedup_fields")
+    console.print("  3. Relance dry-run si tu modifies raw_parser")
+    console.print(f"  4. Lance : [bold]python3 -m pipeline ingest {data_path}[/bold]")
 
 
 def _print_columns_summary(analysis: dryrun.FileAnalysis) -> None:
@@ -135,12 +127,9 @@ def _print_columns_summary(analysis: dryrun.FileAnalysis) -> None:
     console.print()
 
 
-# ── ingest ────────────────────────────────────────────────────────────────
-
 @cli.command("ingest")
 @click.argument("data_path", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option("--schema", "schema_path", type=click.Path(path_type=Path), default=None,
-              help="Schema YAML à utiliser (sinon cherche dans data_path/.schrod/)")
+@click.option("--schema", "schema_path", type=click.Path(path_type=Path), default=None)
 @click.option("--routing", "routing_path", type=click.Path(path_type=Path), default=None)
 @click.option("--index-fallback", "index_fallback", default=None)
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
@@ -155,7 +144,6 @@ def cmd_ingest(
     workers: Optional[int],
     chunk_size: Optional[int],
 ):
-    """Ingère un dossier de données vers Elasticsearch."""
     console.rule("[bold]Schrodinger Ingester — ingest[/bold]")
 
     cfg = load_config(config_path)
@@ -188,7 +176,6 @@ def cmd_ingest(
     ) as progress:
         overall = progress.add_task("Total", total=len(entries))
 
-        # résout routes + charge schemas avant de commencer
         resolved = []
         for entry in entries:
             try:
@@ -204,8 +191,13 @@ def cmd_ingest(
                 total_stats["skipped"] += 1
                 progress.advance(overall)
 
-        mode = (schema.performance_mode if schema else cfg.defaults.mode)
-        n_workers = workers or (schema.workers if schema else cfg.defaults.workers)
+        if not resolved:
+            console.print("[red]Aucun fichier exploitable après résolution des schemas.[/red]")
+            raise SystemExit(1)
+
+        first_schema = resolved[0][2]
+        mode = (first_schema.performance_mode if first_schema else cfg.defaults.mode)
+        n_workers = workers or (first_schema.workers if first_schema else cfg.defaults.workers)
 
         if mode == "file" and n_workers > 1:
             _ingest_parallel(
@@ -221,8 +213,6 @@ def cmd_ingest(
 
     _print_final_stats(total_stats, len(entries))
 
-
-# ── Ingestion parallèle ───────────────────────────────────────────────────
 
 def _ingest_parallel(resolved, cfg, registry, progress, overall, total_stats, n_workers, chunk_size):
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
@@ -242,8 +232,6 @@ def _ingest_parallel(resolved, cfg, registry, progress, overall, total_stats, n_
                 console.print(f"[red]✗ Erreur inattendue[/red] {entry.display_path} — {e}")
 
 
-# ── Ingestion d'un fichier ────────────────────────────────────────────────
-
 def _ingest_one(
     entry: FileEntry,
     route,
@@ -259,7 +247,6 @@ def _ingest_one(
     short_name = entry.display_path.split("/")[-1][:40]
     task = progress.add_task(f"[dim]{short_name}[/dim]", total=None)
 
-    # ── détection ─────────────────────────────────────────────────────
     file_obj = entry.open()
     try:
         profile = detect(entry.path, file_obj)
@@ -269,18 +256,16 @@ def _ingest_one(
         except Exception:
             pass
 
-    # surcharge encodage/delimiter depuis schema si précisé
     if schema:
         if schema.encoding:
             profile.encoding = schema.encoding
         if schema.delimiter:
             profile.delimiter = schema.delimiter
-        if not profile.has_header and schema.has_header is False:
+        if schema.has_header is False:
             profile.has_header = False
 
     size_bytes = entry.path.stat().st_size if entry.path.exists() else 0
 
-    # ── enregistrement source ──────────────────────────────────────────
     source_id, already_done = registry.register(
         path=str(entry.path),
         filename=entry.real_name,
@@ -301,13 +286,12 @@ def _ingest_one(
         progress.remove_task(task)
         return
 
-    # ── setup indexer + mapping ES ────────────────────────────────────
     chunk_size = override_chunk_size or (schema.chunk_size if schema else cfg.defaults.chunk_size)
     indexer = Indexer(
         es=es,
         target_index=route.target_index,
         workers=1,
-        bulk_size=cfg.defaults.bulk_size,
+        bulk_size=schema.bulk_size if schema else cfg.defaults.bulk_size,
     )
 
     if schema:
@@ -318,7 +302,6 @@ def _ingest_one(
     deduplicator = Deduplicator(schema.dedup_fields if schema else [])
     validator = Validator(schema) if (schema and schema.validation_enabled) else None
 
-    # ── lecture + traitement ──────────────────────────────────────────
     offset = registry.get_offset(source_id)
     reader = get_reader(profile, chunk_size=chunk_size)
     record_count = offset
@@ -326,8 +309,6 @@ def _ingest_one(
     try:
         file_obj = entry.open()
         for chunk in reader.iter_chunks(file_obj, offset=offset):
-
-            # mapper
             if mapper:
                 mapped = []
                 for record in chunk:
@@ -335,28 +316,24 @@ def _ingest_one(
                     if result is not None:
                         mapped.append(result)
                     else:
-                        # champ required manquant
                         indexer.send_errors([{
-                            "source_id":   source_id,
-                            "stage":       "mapping",
-                            "raw_record":  record,
+                            "source_id": source_id,
+                            "stage": "mapping",
+                            "raw_record": record,
                             "line_number": record.get("_line"),
                         }])
             else:
                 mapped = chunk
 
-            # déduplication
             deduped, dupes = deduplicator.process_batch(mapped)
             total_stats["dupes"] += dupes
 
-            # validation
             if validator:
                 valid, errors = validator.validate_batch(deduped, source_id)
                 indexer.send_errors(errors)
             else:
                 valid = deduped
 
-            # indexation
             ok, failed = indexer.index_batch(valid, source_id)
             total_stats["indexed"] += ok
             total_stats["failed"] += failed
@@ -380,24 +357,18 @@ def _ingest_one(
         progress.remove_task(task)
 
 
-# ── Stats finales ─────────────────────────────────────────────────────────
-
 def _print_final_stats(stats: dict, total_files: int) -> None:
     console.print()
     console.rule("[bold]Résumé[/bold]")
     table = Table(show_header=False, box=None, padding=(0, 3))
-    table.add_row("Fichiers traités",  f"[cyan]{total_files}[/cyan]")
+    table.add_row("Fichiers traités", f"[cyan]{total_files}[/cyan]")
     table.add_row("Skippés (déjà done)", f"[dim]{stats['skipped']}[/dim]")
-    table.add_row("Documents indexés",  f"[green]{stats['indexed']:,}[/green]")
-    table.add_row("Doublons éliminés",  f"[yellow]{stats['dupes']:,}[/yellow]")
+    table.add_row("Documents indexés", f"[green]{stats['indexed']:,}[/green]")
+    table.add_row("Doublons éliminés", f"[yellow]{stats['dupes']:,}[/yellow]")
     table.add_row("Échecs d'indexation", f"[red]{stats['failed']:,}[/red]")
     console.print(table)
     console.print()
 
-def _print_random_logo():
-    logo = random.choice(LOGO_LIST)
-    rprint(logo)
-    console.print()
 
 def main():
     cli()
