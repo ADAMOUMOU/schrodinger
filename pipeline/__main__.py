@@ -12,6 +12,7 @@ from rich.progress import (
     TextColumn, TimeElapsedColumn, TaskID,
 )
 from rich.table import Table
+from rich.prompt import Confirm
 
 from pipeline.config import load_config, AppConfig
 from pipeline.discovery import discover, FileEntry
@@ -24,6 +25,12 @@ from pipeline.validator import Validator
 from pipeline.indexer import Indexer
 from pipeline.routing import Router, NoIndexResolved
 from pipeline import dryrun
+from pipeline.dryrun import run as run_dryrun
+from pipeline.configure import interactive_configure
+
+from pipeline.dryrun import DryRunResult
+from pipeline.configure import interactive_configure
+
 
 console = Console()
 
@@ -103,6 +110,16 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
     console.print("  2. Complète dataset / target_index / dedup_fields")
     console.print("  3. Relance dry-run si tu modifies raw_parser")
     console.print(f"  4. Lance : [bold]python3 -m pipeline ingest {data_path}[/bold]")
+
+    result = DryRunResult(
+        data_path=data_path,
+        groups=groups,
+        errors=errors,
+    )
+
+    console.print()
+    if Confirm.ask("🚀 Lancer la configuration interactive maintenant ?", default=True):
+        interactive_configure(result, data_path)
 
 
 def _print_columns_summary(analysis: dryrun.FileAnalysis) -> None:
@@ -212,6 +229,14 @@ def cmd_ingest(
                 )
 
     _print_final_stats(total_stats, len(entries))
+
+@cli.command("configure")
+@click.argument("data_path", type=click.Path(exists=True, path_type=Path))
+def cmd_configure(data_path: Path):
+    """Configure interactivement les YAML après dry-run."""
+    result = run_dryrun(data_path, interactive=False)
+    interactive_configure(result, data_path)
+
 
 
 def _ingest_parallel(resolved, cfg, registry, progress, overall, total_stats, n_workers, chunk_size):

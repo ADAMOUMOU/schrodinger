@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Optional
 import yaml
+from rich.prompt import Confirm
 
 from pipeline.discovery import discover, FileEntry
 from pipeline.detectors import detect, FileProfile
@@ -76,7 +77,7 @@ class DryRunResult:
     errors: list[tuple[FileEntry, str]]
 
 
-def run(data_path: Path) -> DryRunResult:
+def run(data_path: Path, interactive: bool = False) -> DryRunResult:
     entries = list(discover(data_path))
     analyses: list[FileAnalysis] = []
     errors: list[tuple[FileEntry, str]] = []
@@ -89,7 +90,14 @@ def run(data_path: Path) -> DryRunResult:
             errors.append((entry, str(e)))
 
     groups = _group_by_structure(analyses)
-    return DryRunResult(data_path=data_path, groups=groups, errors=errors)
+    result = DryRunResult(data_path=data_path, groups=groups, errors=errors)
+
+    if interactive and Confirm.ask("🚀 Lancer configuration interactive ?", default=True):
+        from pipeline.configure import interactive_configure
+        interactive_configure(result, data_path)
+
+    return result
+
 
 
 def generate_yaml(
