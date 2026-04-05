@@ -55,19 +55,22 @@ def _print_groups_summary(groups: List[List[Any]]):
     table.add_column("Fichiers")
     table.add_column("Colonnes")
     table.add_column("Confiance pattern")
-    
+
     for i, group in enumerate(groups):
         first = group[0]
-        conf = getattr(first, 'detected_pattern', {}).get('confidence', 0)
+        pattern = getattr(first, "detected_pattern", None) or {}
+        conf = pattern.get("confidence", 0)
+
         table.add_row(
             f"{i+1}",
             str(len(group)),
             str(len(first.columns)),
             f"{conf:.0%}" if conf else "—"
         )
-    
+
     print(table)
     print()
+
 
 
 def _configure_defaults(data_path: Path) -> Dict[str, str]:
