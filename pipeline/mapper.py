@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,13 +29,14 @@ TRANSFORMS = {
 @dataclass
 class RawParserConfig:
     source_field: str
-    mode: str                           # delimiter | regex
+    mode: str                           # delimiter | regex | csv
     delimiter: Optional[str] = None
     max_splits: Optional[int] = None
     columns: Optional[list[str]] = None
     pattern: Optional[str] = None
     keep_original: bool = True
     target_original: str = "raw_line"
+    quotechar: str = '"'
     compiled_pattern: Any = None
 
 
@@ -136,6 +139,7 @@ def _parse_raw_parser(raw: dict) -> Optional[RawParserConfig]:
         pattern=rp.get("pattern"),
         keep_original=rp.get("keep_original", True),
         target_original=rp.get("target_original", "raw_line"),
+        quotechar=rp.get("quotechar", '"'),
     )
 
     if cfg.mode == "regex":
@@ -143,8 +147,8 @@ def _parse_raw_parser(raw: dict) -> Optional[RawParserConfig]:
             raise ValueError("raw_parser.mode=regex requiert 'pattern'")
         cfg.compiled_pattern = re.compile(cfg.pattern)
 
-    if cfg.mode == "delimiter" and not cfg.delimiter:
-        raise ValueError("raw_parser.mode=delimiter requiert 'delimiter'")
+    if cfg.mode in ("delimiter", "csv") and not cfg.delimiter:
+        raise ValueError(f"raw_parser.mode={cfg.mode} requiert 'delimiter'")
 
     return cfg
 
@@ -238,7 +242,29 @@ class Mapper:
             if len(parts) < len(columns):
                 parts += [""] * (len(columns) - len(parts))
             elif len(parts) > len(columns):
-                parts = parts[:len(columns)]
+                head = parts[:len(columns) - 1]
+                tail = rp.delimiter.join(parts[len(columns) - 1:])
+                parts = head + [tail]
+
+            for i, col in enumerate(columns):
+                parsed[col] = parts[i] if i < len(parts) else ""
+
+        elif rp.mode == "csv":
+            reader = csv.reader(
+                [source_value],
+                delimiter=rp.delimiter,
+                quotechar=rp.quotechar,
+                skipinitialspace=False,
+            )
+            parts = next(reader, [])
+            columns = rp.columns or [f"part_{i+1}" for i in range(len(parts))]
+
+            if len(parts) < len(columns):
+                parts += [""] * (len(columns) - len(parts))
+            elif len(parts) > len(columns):
+                head = parts[:len(columns) - 1]
+                tail = rp.delimiter.join(parts[len(columns) - 1:])
+                parts = head + [tail]
 
             for i, col in enumerate(columns):
                 parsed[col] = parts[i] if i < len(parts) else ""

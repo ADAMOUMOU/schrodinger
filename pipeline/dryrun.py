@@ -7,6 +7,7 @@ import re
 from collections import defaultdict, Counter
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import mean
 from typing import Optional
 import yaml
 
@@ -23,7 +24,7 @@ SEMANTIC_HINTS = {
     "phone": ["tel", "phone", "telephone", "mobile", "portable", "gsm"],
     "password": ["password", "mdp", "passwd", "pwd", "mot_de_passe", "hash", "pw"],
     "address": ["adresse", "address", "addr", "rue", "street", "voie"],
-    "username": ["username", "login", "user", "pseudo", "identifiant", "handle", "id"],
+    "username": ["username", "login", "user", "pseudo", "identifiant", "handle"],
     "ip": ["ip", "ip_address", "ipv4", "ipv6"],
     "url": ["url", "uri", "website", "site", "lien", "link"],
     "name": ["nom", "prenom", "name", "firstname", "lastname", "fullname"],
@@ -37,6 +38,12 @@ HASH_PATTERNS_QUICK = [
     (r"^[a-f0-9]{128}$", "sha512"),
     (r"^[a-f0-9]{32}$", "md5"),
 ]
+
+HEADER_HINTS = {
+    "id", "phone", "email", "first_name", "last_name", "gender", "birthday",
+    "locale", "hometown", "location", "link", "username", "name", "country",
+    "city", "mobile", "tel", "mail"
+}
 
 
 @dataclass
@@ -183,16 +190,17 @@ def _extract_csv(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int]
     rows = []
 
     try:
-        if profile.has_header:
-            headers = [h.strip() for h in next(reader)]
-            source_columns = [None] * len(headers)
-        else:
-            first_row = next(reader)
-            headers = [f"col_{i}" for i in range(len(first_row))]
-            source_columns = list(range(len(first_row)))
-            rows.append(first_row)
+        first_row = next(reader)
     except StopIteration:
         return [], 0
+
+    if _looks_like_header(first_row):
+        headers = [h.strip() or f"col_{i}" for i, h in enumerate(first_row)]
+        source_columns = [None] * len(headers)
+    else:
+        headers = [f"col_{i}" for i in range(len(first_row))]
+        source_columns = list(range(len(first_row)))
+        rows.append(first_row)
 
     for row in reader:
         rows.append(row)
@@ -244,7 +252,7 @@ def _extract_txt_lite(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo],
 
     lines = []
     max_lines = RAW_PATTERN_SAMPLE
-    max_chars = 4000
+    max_chars = 6000
 
     for i, line in enumerate(file_obj):
         if i >= max_lines:
@@ -259,7 +267,7 @@ def _extract_txt_lite(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo],
 
 
 def _infer_column(name: str, source_column: Optional[int], values: list[str]) -> ColumnInfo:
-    non_null = [v for v in values if v]
+    non_null = [v for v in values if v not in ("", None)]
     has_nulls = len(non_null) < len(values)
     semantic, confidence = _infer_semantic(name, non_null)
     inferred_type = _infer_type(non_null)
@@ -289,30 +297,43 @@ def _infer_semantic(name: str, values: list[str]) -> tuple[Optional[str], float]
     sample = values[:INFER_ROWS]
     n = len(sample)
 
-    email_count = sum(1 for v in sample if re.match(r"[^@]+@[^@]+\.[^@]+", v))
-    if email_count / n > 0.7:
+    email_count = sum(1 for v in sample if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", v))
+    if email_count / n > 0.9:
         return "email", round(email_count / n, 2)
 
-    hash_count = sum(1 for v in sample if any(re.match(p, v) for p, _ in HASH_PATTERNS_QUICK))
-    if hash_count / n > 0.7:
-        return "password", round(hash_count / n, 2)
-
-    ip_count = sum(1 for v in sample if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", v))
-    if ip_count / n > 0.7:
-        return "ip", round(ip_count / n, 2)
-
     url_count = sum(1 for v in sample if re.match(r"^https?://", v))
-    if url_count / n > 0.7:
+    if url_count / n > 0.9:
         return "url", round(url_count / n, 2)
 
-    phone_count = sum(1 for v in sample if re.match(r"^\+?\d[\d\s().-]{6,}$", v))
-    if phone_count / n > 0.7:
+    ip_count = sum(1 for v in sample if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", v))
+    if ip_count / n > 0.95:
+        return "ip", round(ip_count / n, 2)
+
+    phone_count = sum(1 for v in sample if _looks_like_phone(v))
+    if phone_count / n > 0.9:
         return "phone", round(phone_count / n, 2)
 
-    if n > 0:
-        alpha_count = sum(1 for v in sample if re.search(r"[A-Za-zÀ-ÿ؀-ۿ]", v))
-        if alpha_count / n > 0.7:
-            return "name", round(alpha_count / n, 2)
+    gender_count = sum(1 for v in sample if v.strip().lower() in {"male", "female", "m", "f"})
+    if gender_count / n > 0.9:
+        return "gender", round(gender_count / n, 2)
+
+    status_count = sum(1 for v in sample if v.strip().lower() in {
+        "single", "married", "engaged", "divorced", "widowed"
+    })
+    if status_count / n > 0.8:
+        return "status", round(status_count / n, 2)
+
+    country_count = sum(1 for v in sample if _looks_like_country_or_location(v))
+    if country_count / n > 0.8:
+        return "location", round(country_count / n, 2)
+
+    hash_count = sum(1 for v in sample if any(re.match(p, v) for p, _ in HASH_PATTERNS_QUICK))
+    if hash_count / n > 0.8:
+        return "password", round(hash_count / n, 2)
+
+    name_count = sum(1 for v in sample if _looks_like_name(v))
+    if name_count / n > 0.8:
+        return "name", round(name_count / n, 2)
 
     return None, 0.0
 
@@ -325,6 +346,9 @@ def _infer_type(values: list[str]) -> str:
     int_count = float_count = date_count = bool_count = 0
 
     for v in sample:
+        if _looks_like_phone(v):
+            continue
+
         try:
             int(v.replace(" ", ""))
             int_count += 1
@@ -343,17 +367,17 @@ def _infer_type(values: list[str]) -> str:
             bool_count += 1
             continue
 
-        if re.match(r"\d{1,4}[-/\.]\d{1,2}[-/\.]\d{2,4}", v):
+        if _looks_like_date(v):
             date_count += 1
 
     n = len(sample)
-    if int_count / n > 0.8:
+    if int_count / n > 0.9:
         return "integer"
-    if float_count / n > 0.8:
+    if float_count / n > 0.9:
         return "float"
-    if bool_count / n > 0.8:
+    if bool_count / n > 0.9:
         return "boolean"
-    if date_count / n > 0.7:
+    if date_count / n > 0.8:
         return "date"
     return "string"
 
@@ -375,19 +399,16 @@ def _detect_or_apply_raw_pattern(lines: list[str], parser: Optional[dict]) -> Op
 def _apply_declared_parser(lines: list[str], parser: dict) -> Optional[dict]:
     mode = parser.get("mode")
     source_field = parser.get("source_field", "line")
+    columns = parser.get("columns") or []
 
     if mode == "delimiter":
         delimiter = parser.get("delimiter")
-        columns = parser.get("columns") or []
         max_splits = parser.get("max_splits")
         parsed_rows = []
 
         for line in lines[:RAW_PATTERN_SAMPLE]:
             parts = line.split(delimiter, max_splits if max_splits is not None else -1)
-            if len(parts) < len(columns):
-                parts += [""] * (len(columns) - len(parts))
-            elif len(parts) > len(columns):
-                parts = parts[:len(columns)]
+            parts = _fit_parts(parts, columns, delimiter)
             parsed_rows.append(dict(zip(columns, parts)))
 
         return {
@@ -399,11 +420,36 @@ def _apply_declared_parser(lines: list[str], parser: dict) -> Optional[dict]:
             "confidence": 1.0,
         }
 
+    if mode == "csv":
+        delimiter = parser.get("delimiter")
+        quotechar = parser.get("quotechar", '"')
+        parsed_rows = []
+
+        for line in lines[:RAW_PATTERN_SAMPLE]:
+            try:
+                reader = csv.reader([line], delimiter=delimiter, quotechar=quotechar)
+                parts = next(reader, [])
+            except Exception:
+                continue
+
+            parts = _fit_parts(parts, columns, delimiter)
+            parsed_rows.append(dict(zip(columns, parts)))
+
+        return {
+            "mode": "csv",
+            "source_field": source_field,
+            "delimiter": delimiter,
+            "quotechar": quotechar,
+            "columns": columns,
+            "parsed_rows": parsed_rows,
+            "confidence": 1.0,
+        }
+
     if mode == "regex":
         pattern = parser.get("pattern")
         compiled = re.compile(pattern)
         parsed_rows = []
-        columns = []
+        inferred_columns = []
 
         for line in lines[:RAW_PATTERN_SAMPLE]:
             m = compiled.match(line)
@@ -412,8 +458,8 @@ def _apply_declared_parser(lines: list[str], parser: dict) -> Optional[dict]:
             row = m.groupdict()
             if row:
                 parsed_rows.append(row)
-                if not columns:
-                    columns = list(row.keys())
+                if not inferred_columns:
+                    inferred_columns = list(row.keys())
 
         if not parsed_rows:
             return None
@@ -422,7 +468,7 @@ def _apply_declared_parser(lines: list[str], parser: dict) -> Optional[dict]:
             "mode": "regex",
             "source_field": source_field,
             "pattern": pattern,
-            "columns": columns,
+            "columns": inferred_columns,
             "parsed_rows": parsed_rows,
             "confidence": 1.0,
         }
@@ -438,49 +484,162 @@ def _auto_detect_raw_pattern(lines: list[str]) -> Optional[dict]:
     best = None
 
     for delim in candidates:
-        counts = [line.count(delim) for line in lines[:RAW_PATTERN_SAMPLE] if delim in line]
-        if not counts:
-            continue
+        candidate_csv = _score_csv_candidate(lines, delim)
+        candidate_delim = _score_delimiter_candidate(lines, delim)
 
-        coverage = len(counts) / min(len(lines), RAW_PATTERN_SAMPLE)
-        common = Counter(counts).most_common(1)
-        if not common:
-            continue
-
-        most_common_count, most_common_freq = common[0]
-        stability = most_common_freq / len(counts)
-
-        if most_common_count < 1:
-            continue
-
-        columns_count = most_common_count + 1
-        confidence = round((coverage * 0.5) + (stability * 0.5), 3)
-
-        if coverage >= 0.85 and stability >= 0.85:
-            parsed_rows = []
-            columns = [f"part_{i+1}" for i in range(columns_count)]
-            for line in lines[:RAW_PATTERN_SAMPLE]:
-                parts = line.split(delim, most_common_count)
-                if len(parts) < columns_count:
-                    parts += [""] * (columns_count - len(parts))
-                elif len(parts) > columns_count:
-                    parts = parts[:columns_count]
-                parsed_rows.append(dict(zip(columns, parts)))
-
-            candidate = {
-                "mode": "delimiter",
-                "source_field": "line",
-                "delimiter": delim,
-                "columns": columns,
-                "max_splits": most_common_count,
-                "parsed_rows": parsed_rows,
-                "confidence": confidence,
-            }
-
-            if best is None or candidate["confidence"] > best["confidence"]:
+        for candidate in (candidate_csv, candidate_delim):
+            if candidate is None:
+                continue
+            if best is None or candidate["score"] > best["score"]:
                 best = candidate
 
-    return best
+    if best and best["score"] >= 0.72:
+        best.pop("score", None)
+        return best
+    return None
+
+
+def _score_csv_candidate(lines: list[str], delim: str) -> Optional[dict]:
+    parsed_rows = []
+    lengths = []
+    quote_lines = 0
+    broken = 0
+
+    for line in lines[:RAW_PATTERN_SAMPLE]:
+        if delim not in line:
+            continue
+        if '"' in line:
+            quote_lines += 1
+        try:
+            row = next(csv.reader([line], delimiter=delim, quotechar='"'))
+        except Exception:
+            broken += 1
+            continue
+        if len(row) <= 1:
+            continue
+        parsed_rows.append(row)
+        lengths.append(len(row))
+
+    if len(parsed_rows) < max(10, int(len(lines[:RAW_PATTERN_SAMPLE]) * 0.4)):
+        return None
+
+    common_len, common_freq = Counter(lengths).most_common(1)[0]
+    stability = common_freq / len(lengths)
+    coverage = len(parsed_rows) / min(len(lines), RAW_PATTERN_SAMPLE)
+    quote_bonus = 0.12 if quote_lines > 0 else 0.0
+    break_penalty = 0.2 if broken > 0 else 0.0
+
+    score = (coverage * 0.35) + (stability * 0.45) + quote_bonus - break_penalty
+
+    if common_len < 2 or stability < 0.75:
+        return None
+
+    filtered_rows = [r for r in parsed_rows if len(r) == common_len][:RAW_PATTERN_SAMPLE]
+    if _looks_too_broken(filtered_rows):
+        return None
+
+    columns = filtered_rows[0]
+    data_rows = filtered_rows[1:]
+
+    if _looks_like_header(columns):
+        header = [_sanitize_col_name(c, i) for i, c in enumerate(columns)]
+        parsed_dicts = [dict(zip(header, r)) for r in data_rows if len(r) == len(header)]
+        return {
+            "mode": "csv",
+            "source_field": "line",
+            "delimiter": delim,
+            "quotechar": '"',
+            "columns": header,
+            "parsed_rows": parsed_dicts,
+            "score": score + 0.08,
+            "confidence": round(min(score + 0.08, 0.99), 3),
+        }
+
+    header = [f"part_{i+1}" for i in range(common_len)]
+    parsed_dicts = [dict(zip(header, r)) for r in filtered_rows if len(r) == len(header)]
+    return {
+        "mode": "csv",
+        "source_field": "line",
+        "delimiter": delim,
+        "quotechar": '"',
+        "columns": header,
+        "parsed_rows": parsed_dicts,
+        "score": score,
+        "confidence": round(min(score, 0.99), 3),
+    }
+
+
+def _score_delimiter_candidate(lines: list[str], delim: str) -> Optional[dict]:
+    matches = []
+    counts = []
+
+    for line in lines[:RAW_PATTERN_SAMPLE]:
+        if delim not in line:
+            continue
+        count = line.count(delim)
+        if count < 1:
+            continue
+        counts.append(count)
+        matches.append(line)
+
+    if not matches:
+        return None
+
+    coverage = len(matches) / min(len(lines), RAW_PATTERN_SAMPLE)
+    common = Counter(counts).most_common(1)
+    if not common:
+        return None
+
+    common_count, common_freq = common[0]
+    stability = common_freq / len(counts)
+    columns_count = common_count + 1
+
+    if coverage < 0.85 or stability < 0.85 or columns_count < 2:
+        return None
+
+    parsed_rows = []
+    for line in lines[:RAW_PATTERN_SAMPLE]:
+        parts = line.split(delim, common_count)
+        if len(parts) < columns_count:
+            parts += [""] * (columns_count - len(parts))
+        elif len(parts) > columns_count:
+            head = parts[:columns_count - 1]
+            tail = delim.join(parts[columns_count - 1:])
+            parts = head + [tail]
+        parsed_rows.append(parts)
+
+    consistent_rows = [r for r in parsed_rows if len(r) == columns_count]
+    if _looks_too_broken(consistent_rows):
+        return None
+
+    score = (coverage * 0.45) + (stability * 0.45) - (0.08 if _contains_probable_csv(lines[:30], delim) else 0.0)
+
+    columns = [f"part_{i+1}" for i in range(columns_count)]
+    parsed_dicts = [dict(zip(columns, r)) for r in consistent_rows]
+    return {
+        "mode": "delimiter",
+        "source_field": "line",
+        "delimiter": delim,
+        "columns": columns,
+        "max_splits": common_count,
+        "parsed_rows": parsed_dicts,
+        "score": score,
+        "confidence": round(min(score, 0.99), 3),
+    }
+
+
+def _fit_parts(parts: list[str], columns: list[str], delimiter: str) -> list[str]:
+    if not columns:
+        return parts
+
+    if len(parts) < len(columns):
+        parts += [""] * (len(columns) - len(parts))
+    elif len(parts) > len(columns):
+        head = parts[:len(columns) - 1]
+        tail = delimiter.join(parts[len(columns) - 1:])
+        parts = head + [tail]
+
+    return parts
 
 
 def _build_columns_from_parsed_preview(parsed_rows: list[dict]) -> list[ColumnInfo]:
@@ -501,8 +660,10 @@ def _build_dense_preview(parsed_rows: list[dict], columns: list[str], max_rows: 
     for row in parsed_rows:
         for col in columns:
             val = row.get(col, "")
-            if val not in ("", None) and val not in non_empty_per_col[col]:
-                non_empty_per_col[col].append(str(val))
+            if val not in ("", None):
+                sval = str(val).strip()
+                if sval and sval not in non_empty_per_col[col]:
+                    non_empty_per_col[col].append(sval)
 
     result = []
     for i in range(max_rows):
@@ -569,9 +730,14 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
             lines += [f"  source_field: {(existing_raw_parser or {}).get('source_field', active.get('source_field', 'line'))}"]
             lines += [f"  mode: {active['mode']}"]
 
-            if active["mode"] == "delimiter":
+            if active["mode"] in ("delimiter", "csv"):
                 lines += [f"  delimiter: \"{active['delimiter']}\""]
+
+            if active["mode"] == "delimiter":
                 lines += [f"  max_splits: {active.get('max_splits', len(columns)-1)}"]
+
+            if active["mode"] == "csv":
+                lines += [f"  quotechar: '{active.get('quotechar', '\"')}'"]
 
             if active["mode"] == "regex":
                 pattern_value = (existing_raw_parser or {}).get("pattern", active["pattern"])
@@ -591,9 +757,9 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
             parsed_rows = active["parsed_rows"]
             dense_preview = _build_dense_preview(parsed_rows, preview_columns, max_rows=3)
 
+            lines += [f"# Pattern détecté automatiquement — confiance: {active.get('confidence', 0.0):.0%}"]
             lines += ["# Aperçu après parsing :"]
-            header = " | ".join(preview_columns)
-            lines += [f"# {header}"]
+            lines += [f"# {' | '.join(preview_columns)}"]
             for row in dense_preview:
                 lines += [f"# {' | '.join(row)}"]
             lines += [""]
@@ -616,7 +782,7 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
         if col.sample_values:
             lines += ["    # Exemples :"]
             for ex in col.sample_values[:3]:
-                safe = str(ex).replace("\n", " ")[:80]
+                safe = str(ex).replace("\n", " ")[:100]
                 lines += [f"    # - {safe}"]
 
         if col.has_nulls:
@@ -638,6 +804,9 @@ def _default_es_type(col: ColumnInfo) -> str:
         "ip": "ip",
         "url": "url",
         "country": "keyword",
+        "location": "keyword",
+        "gender": "keyword",
+        "status": "keyword",
     }
 
     if col.inferred_semantic in semantic_map:
@@ -651,3 +820,100 @@ def _default_es_type(col: ColumnInfo) -> str:
         "string": "keyword",
     }
     return type_map.get(col.inferred_type, "keyword")
+
+
+def _looks_like_phone(v: str) -> bool:
+    s = v.strip()
+    if not s:
+        return False
+    if re.search(r"[A-Za-z]", s):
+        return False
+    digits = re.sub(r"\D", "", s)
+    if len(digits) < 7 or len(digits) > 15:
+        return False
+    if s.startswith("+"):
+        return True
+    if re.search(r"[()\s.-]", s):
+        return True
+    if s.startswith("0") and len(digits) >= 8:
+        return True
+    return False
+
+
+def _looks_like_date(v: str) -> bool:
+    s = v.strip()
+    return bool(re.match(r"^\d{1,4}[-/\.]\d{1,2}[-/\.]\d{1,4}", s))
+
+
+def _looks_like_name(v: str) -> bool:
+    s = v.strip()
+    if not s:
+        return False
+    if re.match(r"^https?://", s):
+        return False
+    if s.lower() in {"male", "female", "single", "married", "engaged", "divorced", "widowed"}:
+        return False
+    if re.match(r"^[a-z]{2}_[A-Z]{2}$", s):
+        return False
+    if re.match(r"^\d+$", s):
+        return False
+    return bool(re.search(r"[A-Za-zÀ-ÿ؀-ۿ]", s))
+
+
+def _looks_like_country_or_location(v: str) -> bool:
+    s = v.strip()
+    if not s:
+        return False
+    if re.match(r"^https?://", s):
+        return False
+    if "," in s:
+        return True
+    words = s.split()
+    return 1 <= len(words) <= 4 and all(re.search(r"[A-Za-zÀ-ÿ؀-ۿ]", w) for w in words)
+
+
+def _looks_like_header(row: list[str]) -> bool:
+    normalized = []
+    for cell in row:
+        s = cell.strip().lower().replace(" ", "_")
+        s = re.sub(r"[^a-z0-9_]+", "", s)
+        if s:
+            normalized.append(s)
+
+    if not normalized:
+        return False
+
+    hint_hits = sum(1 for s in normalized if s in HEADER_HINTS)
+    alpha_cells = sum(1 for s in normalized if re.match(r"^[a-z_][a-z0-9_]*$", s))
+    return hint_hits >= 1 and alpha_cells >= max(2, len(normalized) // 2)
+
+
+def _sanitize_col_name(value: str, idx: int) -> str:
+    s = value.strip().lower().replace(" ", "_")
+    s = re.sub(r"[^a-z0-9_]+", "", s)
+    return s or f"part_{idx+1}"
+
+
+def _contains_probable_csv(lines: list[str], delim: str) -> bool:
+    if delim == ":":
+        return False
+    quote_lines = sum(1 for line in lines if '"' in line and delim in line)
+    return quote_lines >= 2
+
+
+def _looks_too_broken(rows: list[list[str]]) -> bool:
+    if not rows:
+        return True
+
+    width = len(rows[0])
+    if width <= 1:
+        return True
+
+    empty_ratios = []
+    for i in range(width):
+        col_vals = [r[i].strip() if i < len(r) else "" for r in rows]
+        empty = sum(1 for v in col_vals if not v)
+        empty_ratios.append(empty / len(col_vals))
+
+    avg_empty = mean(empty_ratios)
+    return avg_empty > 0.80
