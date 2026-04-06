@@ -180,7 +180,7 @@ def _iter_zip(path: Path) -> Generator[FileEntry, None, None]:
 
 def _iter_rar(path: Path) -> Generator[FileEntry, None, None]:
     if not RAR_AVAILABLE:
-        print(f"[WARN] rarfile non installé — ignoré : {path}")
+        print(f"[WARN] rarfile not installed - ignored : {path}")
         return
     try:
         with rarfile.RarFile(path, "r") as rf:
@@ -239,4 +239,4 @@ def _open_inner(archive_path: Path, inner_path: str, compression: Optional[str])
 
 
 def _warn_archive(path: Path, error: Exception) -> None:
-    print(f"[WARN] Archive illisible, ignorée : {path} — {error}")
+    print(f"[WARN] destroyed archive, ignored : {path} — {error}")

@@ -92,7 +92,7 @@ def run(data_path: Path, interactive: bool = False) -> DryRunResult:
     groups = _group_by_structure(analyses)
     result = DryRunResult(data_path=data_path, groups=groups, errors=errors)
 
-    if interactive and Confirm.ask("🚀 Lancer configuration interactive ?", default=True):
+    if interactive and Confirm.ask("start interactive configuration ?", default=True):
         from pipeline.configure import interactive_configure
         interactive_configure(result, data_path)
 
@@ -696,12 +696,12 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
         sources_comment += f"\n# ... et {len(all_analyses) - 5} autres"
 
     lines = [
-        "# ⚠ GÉNÉRÉ PAR DRY-RUN — À COMPLÉTER AVANT UTILISATION",
-        f"# Fichiers analysés : {len(all_analyses)}",
+        "# GENERATED CONFIG - review and edit as needed",
+        f"# files analyzed : {len(all_analyses)}",
         sources_comment,
         "",
-        f"dataset: {(existing_yaml or {}).get('dataset', 'À_NOMMER')}",
-        f"target_index: {(existing_yaml or {}).get('target_index', 'À_NOMMER')}",
+        f"dataset: {(existing_yaml or {}).get('dataset', 'TODO')}",
+        f"target_index: {(existing_yaml or {}).get('target_index', 'TODO')}",
         "",
         "performance:",
         f"  mode: {(existing_yaml or {}).get('performance', {}).get('mode', 'file')}            # file | chunk",
@@ -765,8 +765,8 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
             parsed_rows = active["parsed_rows"]
             dense_preview = _build_dense_preview(parsed_rows, preview_columns, max_rows=3)
 
-            lines += [f"# Pattern détecté automatiquement — confiance: {active.get('confidence', 0.0):.0%}"]
-            lines += ["# Aperçu après parsing :"]
+            lines += [f"# auto detected pattern — confidence: {active.get('confidence', 0.0):.0%}"]
+            lines += ["# preview after parsing :"]
             lines += [f"# {' | '.join(preview_columns)}"]
             for row in dense_preview:
                 lines += [f"# {' | '.join(row)}"]
@@ -780,7 +780,7 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
         lines += [f"    type: {col.inferred_type}"]
 
         if col.inferred_semantic:
-            lines += [f"    semantic: {col.inferred_semantic}    # inféré — {col.semantic_confidence:.0%}"]
+            lines += [f"    semantic: {col.inferred_semantic}    # inferred — {col.semantic_confidence:.0%}"]
         else:
             lines += ["    semantic: ~"]
 
@@ -794,7 +794,7 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
                 lines += [f"    # - {safe}"]
 
         if col.has_nulls:
-            lines += ["    # ⚠ valeurs vides observées"]
+            lines += ["    # empty values detected in sample"]
 
         lines += [""]
 

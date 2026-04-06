@@ -45,12 +45,12 @@ def cli():
 @click.argument("data_path", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
 def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
-    console.rule("[bold]Schrodinger Ingester — dry-run[/bold]")
-    console.print(f"Analyse de [cyan]{data_path}[/cyan]...\n")
+    console.rule("[bold]schrodinger — dry-run[/bold]")
+    console.print(f"analyzing [cyan]{data_path}[/cyan]...\n")
 
     entries = list(discover(data_path))
     if not entries:
-        console.print("[red]Aucun fichier de données trouvé.[/red]")
+        console.print("[red]nothing found.[/red]")
         raise SystemExit(1)
 
     analyses = []
@@ -64,7 +64,7 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
         TimeElapsedColumn(),
         console=console,
     ) as progress:
-        task = progress.add_task("Analyse des fichiers", total=len(entries))
+        task = progress.add_task("file analysis", total=len(entries))
 
         for entry in entries:
             try:
@@ -76,14 +76,14 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
                 progress.advance(task)
 
     if errors:
-        console.print(f"[yellow]⚠ {len(errors)} fichier(s) ignoré(s) :[/yellow]")
+        console.print(f"[yellow]⚠ {len(errors)} file(s) ignored :[/yellow]")
         for entry, err in errors:
             console.print(f"   [dim]{entry.display_path}[/dim] — {err}")
         console.print()
 
     groups = dryrun._group_by_structure(analyses)
     if not groups:
-        console.print("[red]Aucun fichier exploitable trouvé.[/red]")
+        console.print("[red]nothing found.[/red]")
         raise SystemExit(1)
 
     generated: list[Path] = []
@@ -94,22 +94,22 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
         generated.append(yaml_path)
 
         console.print(
-            f"[green]✓[/green] {len(group)} fichier(s) → "
+            f"[green]✓[/green] {len(group)} file(s) → "
             f"[cyan]{yaml_path.relative_to(data_path)}[/cyan]"
         )
         _print_columns_summary(ref)
 
     console.print()
     console.print(
-        f"[bold]{len(generated)} schema(s) généré(s) dans[/bold] "
+        f"[bold]{len(generated)} schema(s) generated in[/bold] "
         f"[cyan]{data_path / '.schrod'}[/cyan]"
     )
     console.print()
-    console.print("Étapes suivantes :")
-    console.print("  1. Vérifie ou ajuste raw_parser si proposé")
-    console.print("  2. Complète dataset / target_index / dedup_fields")
-    console.print("  3. Relance dry-run si tu modifies raw_parser")
-    console.print(f"  4. Lance : [bold]python3 -m pipeline ingest {data_path}[/bold]")
+    console.print("Next steps:")
+    console.print("  1. verify or adjust raw_parser if proposed")
+    console.print("  2. complete dataset / target_index / dedup_fields")
+    console.print("  3. rerun dry-run if you modify raw_parser")
+    console.print(f"  4. run: [bold]python3 -m pipeline ingest {data_path}[/bold]")
 
     result = DryRunResult(
         data_path=data_path,
@@ -118,16 +118,16 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
     )
 
     console.print()
-    if Confirm.ask("🚀 Lancer la configuration interactive maintenant ?", default=True):
+    if Confirm.ask("start interactive configuration?", default=True):
         interactive_configure(result, data_path)
 
 
 def _print_columns_summary(analysis: dryrun.FileAnalysis) -> None:
     table = Table(show_header=True, header_style="bold dim", box=None, padding=(0, 2))
-    table.add_column("Colonne source", style="cyan")
-    table.add_column("Type inféré")
-    table.add_column("Sémantique")
-    table.add_column("Exemples", style="dim")
+    table.add_column("source column", style="cyan")
+    table.add_column("inferred type")
+    table.add_column("semantic")
+    table.add_column("examples", style="dim")
 
     for col in analysis.columns[:12]:
         semantic = (
@@ -161,7 +161,7 @@ def cmd_ingest(
     workers: Optional[int],
     chunk_size: Optional[int],
 ):
-    console.rule("[bold]Schrodinger Ingester — ingest[/bold]")
+    console.rule("[bold]schrodinger — ingest[/bold]")
 
     cfg = load_config(config_path)
 
@@ -175,10 +175,10 @@ def cmd_ingest(
 
     entries = list(discover(data_path))
     if not entries:
-        console.print("[red]Aucun fichier de données trouvé.[/red]")
+        console.print("[red]no files found.[/red]")
         sys.exit(1)
 
-    console.print(f"[cyan]{len(entries)}[/cyan] fichier(s) détecté(s)\n")
+    console.print(f"[cyan]{len(entries)}[/cyan] file(s) detected\n")
 
     registry = SourceRegistry(cfg.get_client())
     total_stats = {"indexed": 0, "failed": 0, "dupes": 0, "skipped": 0}
@@ -204,12 +204,12 @@ def cmd_ingest(
                 total_stats["skipped"] += 1
                 progress.advance(overall)
             except ValueError as e:
-                console.print(f"[red]✗ Schema invalide :[/red] {e}")
+                console.print(f"[red]invalid schema :[/red] {e}")
                 total_stats["skipped"] += 1
                 progress.advance(overall)
 
         if not resolved:
-            console.print("[red]Aucun fichier exploitable après résolution des schemas.[/red]")
+            console.print("[red]no exploitable files found after schema resolution.[/red]")
             raise SystemExit(1)
 
         first_schema = resolved[0][2]
@@ -254,7 +254,7 @@ def _ingest_parallel(resolved, cfg, registry, progress, overall, total_stats, n_
                 future.result()
             except Exception as e:
                 entry = futures[future]
-                console.print(f"[red]✗ Erreur inattendue[/red] {entry.display_path} — {e}")
+                console.print(f"[red]unexpected error[/red] {entry.display_path} — {e}")
 
 
 def _ingest_one(
@@ -305,7 +305,7 @@ def _ingest_one(
     )
 
     if already_done:
-        console.print(f"[dim]skip[/dim] {short_name} (déjà ingéré)")
+        console.print(f"[dim]skip[/dim] {short_name} (already ingested)")
         total_stats["skipped"] += 1
         progress.advance(overall_task)
         progress.remove_task(task)
@@ -384,13 +384,13 @@ def _ingest_one(
 
 def _print_final_stats(stats: dict, total_files: int) -> None:
     console.print()
-    console.rule("[bold]Résumé[/bold]")
+    console.rule("[bold]summary[/bold]")
     table = Table(show_header=False, box=None, padding=(0, 3))
-    table.add_row("Fichiers traités", f"[cyan]{total_files}[/cyan]")
-    table.add_row("Skippés (déjà done)", f"[dim]{stats['skipped']}[/dim]")
-    table.add_row("Documents indexés", f"[green]{stats['indexed']:,}[/green]")
-    table.add_row("Doublons éliminés", f"[yellow]{stats['dupes']:,}[/yellow]")
-    table.add_row("Échecs d'indexation", f"[red]{stats['failed']:,}[/red]")
+    table.add_row("files processed", f"[cyan]{total_files}[/cyan]")
+    table.add_row("skipped (already done)", f"[dim]{stats['skipped']}[/dim]")
+    table.add_row("documents indexed", f"[green]{stats['indexed']:,}[/green]")
+    table.add_row("duplicates removed", f"[yellow]{stats['dupes']:,}[/yellow]")
+    table.add_row("indexing failures", f"[red]{stats['failed']:,}[/red]")
     console.print(table)
     console.print()
 

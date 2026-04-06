@@ -49,8 +49,8 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
 
     if not path.exists():
         raise FileNotFoundError(
-            f"config.yaml introuvable : {path}\n"
-            "Crée un config.yaml à la racine du projet (voir exemple dans la doc)."
+            f"config.yaml not found : {path}\n"
+            "Creates a config.yaml at the root of the project (see example in the docs)."
         )
 
     with open(path, encoding="utf-8") as f:

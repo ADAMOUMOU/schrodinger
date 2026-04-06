@@ -58,6 +58,10 @@ class FieldConfig:
     extra_nulls: set[str]
     pattern: Optional[str]
 
+@dataclass
+class Vec2:
+    x: int
+    y: int
 
 @dataclass
 class Schema:
@@ -118,10 +122,10 @@ def load_schema(path: Path, global_null_values: set[str] = None) -> Schema:
 
 def _check_placeholders(raw: dict, path: Path) -> None:
     text = yaml.dump(raw, allow_unicode=True)
-    if "À_NOMMER" in text:
+    if "TODO" in text:
         raise ValueError(
-            f"Schema incomplet : des champs 'À_NOMMER' existent dans {path}\n"
-            "Complète le YAML avant de lancer l'ingestion."
+            f"incomplete schema : fields 'TODO' exists in {path}\n"
+            "Complete the YAML before launching the ingestion."
         )
 
 
@@ -365,8 +369,8 @@ def build_es_mapping(schema: Schema) -> dict:
         mapping = ES_TYPE_MAP.get(fc.es_type)
         if mapping is None:
             raise ValueError(
-                f"es_type inconnu : '{fc.es_type}' sur le champ '{fc.source_name}'.\n"
-                f"Valeurs acceptées : {sorted(ES_TYPE_MAP.keys())}"
+                f"es_type unknown : '{fc.es_type}' in the field '{fc.source_name}'.\n"
+                f"accepted values : {sorted(ES_TYPE_MAP.keys())}"
             )
         properties[fc.target] = mapping
 
