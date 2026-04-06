@@ -57,11 +57,7 @@ class FieldConfig:
     default_region: str
     extra_nulls: set[str]
     pattern: Optional[str]
-
-@dataclass
-class Vec2:
-    x: int
-    y: int
+    
 
 @dataclass
 class Schema:
