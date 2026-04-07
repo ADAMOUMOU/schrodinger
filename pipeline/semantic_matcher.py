@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional, TYPE_CHECKING
 
@@ -59,6 +60,15 @@ class SemanticMatch:
     semantic_b:     Optional[str] = None
 
 
+@dataclass
+class ColumnGroup:
+    """A group of columns from different files that share the same semantic."""
+    suggested_name: str
+    kind: str                          # "auto" | "ambiguous"
+    min_score: float
+    members: list[ColumnFingerprint]   # all columns in this group
+
+
 def build_fingerprint(
     col_name:   str,
     file_label: str,
@@ -93,7 +103,7 @@ def build_fingerprint(
         sv = str(v).strip()[:60]
         if sv and sv not in seen:
             seen.append(sv)
-        if len(seen) >= 5:
+        if len(seen) >= 8:
             break
 
     return ColumnFingerprint(
@@ -181,6 +191,97 @@ def cross_match_analyses(analyses: "list[FileAnalysis]") -> list[SemanticMatch]:
 
     matches.sort(key=lambda m: m.score, reverse=True)
     return matches
+
+
+def group_matches(
+    matches: list[SemanticMatch],
+    analyses: "list[FileAnalysis]",
+) -> list[ColumnGroup]:
+    """
+    Merge pairwise matches into column groups via union-find.
+    A group = all columns across files that represent the same field.
+    """
+    fps_by_key: dict[tuple[str, str], ColumnFingerprint] = {}
+    for analysis in analyses:
+        label = analysis.entry.display_path
+        for col in analysis.columns:
+            fps_by_key[(label, col.name)] = build_fingerprint(
+                col_name=col.name,
+                file_label=label,
+                values=col.sample_values,
+                semantic=col.inferred_semantic,
+                sem_conf=col.semantic_confidence,
+            )
+
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def find(k):
+        while parent.get(k, k) != k:
+            parent[k] = parent.get(parent[k], parent[k])
+            k = parent[k]
+        return k
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for m in matches:
+        union((m.file_a, m.col_a), (m.file_b, m.col_b))
+
+    clusters: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
+    all_keys = set()
+    for m in matches:
+        all_keys.add((m.file_a, m.col_a))
+        all_keys.add((m.file_b, m.col_b))
+    for k in all_keys:
+        clusters[find(k)].append(k)
+
+    scores_by_pair: dict[frozenset, float] = {}
+    kinds_by_pair: dict[frozenset, str] = {}
+    for m in matches:
+        pk = frozenset({(m.file_a, m.col_a), (m.file_b, m.col_b)})
+        scores_by_pair[pk] = m.score
+        kinds_by_pair[pk] = m.kind
+
+    groups: list[ColumnGroup] = []
+    for root, members_keys in clusters.items():
+        members = [fps_by_key[k] for k in members_keys if k in fps_by_key]
+        if len(members) < 2:
+            continue
+
+        relevant_scores = []
+        has_ambiguous = False
+        for mk in members_keys:
+            for mk2 in members_keys:
+                pk = frozenset({mk, mk2})
+                if pk in scores_by_pair:
+                    relevant_scores.append(scores_by_pair[pk])
+                    if kinds_by_pair.get(pk) == "ambiguous":
+                        has_ambiguous = True
+
+        min_score = min(relevant_scores) if relevant_scores else 0
+        kind = "ambiguous" if has_ambiguous else "auto"
+
+        best_name = None
+        for fp in members:
+            if fp.semantic and fp.confidence >= 0.8:
+                best_name = fp.semantic
+                break
+        if not best_name:
+            def _name_score(n):
+                return 0 if re.match(r"^(col_|part_|field_|_)\d+$", n.lower()) else len(n)
+            best_name = max((fp.col_name for fp in members), key=_name_score)
+
+        groups.append(ColumnGroup(
+            suggested_name=best_name,
+            kind=kind,
+            min_score=min_score,
+            members=members,
+        ))
+
+    groups.sort(key=lambda g: g.min_score, reverse=True)
+    return groups
 
 
 def _suggest_canonical_name(fp_a: ColumnFingerprint, fp_b: ColumnFingerprint) -> str:

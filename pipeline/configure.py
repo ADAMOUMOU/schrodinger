@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 import yaml
 from rich.console import Console
 from rich.prompt import Prompt, Confirm
 from rich.table import Table
 from rich.panel import Panel
-from rich.columns import Columns
 from rich import print
 
-from pipeline.dryrun import DryRunResult, generate_yaml
+from pipeline.dryrun import DryRunResult, generate_yaml, SAMPLE_ROWS
 
 
 console = Console()
@@ -19,8 +18,16 @@ console = Console()
 def interactive_configure(
     result: DryRunResult,
     data_path: Path,
-    cross_match: bool = True,
+    cross_match: bool = False,
 ):
+    if cross_match:
+        _interactive_cross_match(result, data_path)
+        return
+
+    _interactive_standard(result, data_path)
+
+
+def _interactive_standard(result: DryRunResult, data_path: Path):
     print(Panel.fit("[bold green] interactive configuration [/bold green]", padding=(1, 2)))
     print()
 
@@ -34,11 +41,6 @@ def interactive_configure(
         else:
             skipped += 1
 
-    if cross_match:
-        all_analyses = [a for group in result.groups for a in group]
-        if len(all_analyses) > 1:
-            _run_cross_matching(all_analyses, data_path)
-
     _print_final_summary(configured, skipped, len(result.groups))
     print(f"\n[bold green] configuration finished! [/bold green]")
     print(f"edited schemas: {data_path / '.schrod'}")
@@ -46,93 +48,91 @@ def interactive_configure(
     print("  python3 -m pipeline ingest .")
 
 
-def _run_cross_matching(analyses: list, data_path: Path) -> dict:
-    from pipeline.semantic_matcher import cross_match_analyses, AUTO_THRESHOLD, AMBIG_THRESHOLD
+def _interactive_cross_match(result: DryRunResult, data_path: Path):
+    from pipeline.semantic_matcher import (
+        cross_match_analyses, group_matches,
+        AUTO_THRESHOLD, AMBIG_THRESHOLD,
+    )
 
-    console.rule("[bold cyan]🔍 Semantic Cross-Matching[/bold cyan]")
-    console.print(f"[dim]Comparing columns across {len(analyses)} file(s)…[/dim]")
-
-    matches = cross_match_analyses(analyses)
-
-    if not matches:
-        console.print("[dim]No semantic links found between files.[/dim]\n")
-        return {}
-
-    auto_matches  = [m for m in matches if m.kind == "auto"]
-    ambig_matches = [m for m in matches if m.kind == "ambiguous"]
-    canonical: dict[tuple, str] = {}
-
-    if auto_matches:
-        console.print(
-            f"\n[bold green]✓ {len(auto_matches)} automatic match(es)[/bold green] "
-            f"[dim](≥ {AUTO_THRESHOLD:.0%})[/dim]\n"
-        )
-        tbl = Table(box=None, show_header=True, header_style="bold dim", padding=(0, 2))
-        tbl.add_column("File A · Column")
-        tbl.add_column("File B · Column")
-        tbl.add_column("Score", justify="right")
-        tbl.add_column("→ Target")
-
-        for m in auto_matches:
-            canonical[(m.file_a, m.col_a)] = m.suggested_name
-            canonical[(m.file_b, m.col_b)] = m.suggested_name
-            tbl.add_row(
-                f"[cyan]{_short(m.file_a)}[/cyan] · {m.col_a}",
-                f"[cyan]{_short(m.file_b)}[/cyan] · {m.col_b}",
-                f"{m.score:.0%}",
-                f"[green]{m.suggested_name}[/green]",
-            )
-        console.print(tbl)
-        console.print()
-
-    if ambig_matches:
-        console.print(
-            f"[bold yellow]? {len(ambig_matches)} ambiguous match(es)[/bold yellow] "
-            f"[dim]({AMBIG_THRESHOLD:.0%}–{AUTO_THRESHOLD:.0%})[/dim]\n"
-        )
-
-        for idx, m in enumerate(ambig_matches, 1):
-            _print_ambig_panel(m, idx, len(ambig_matches))
-            default_name = (
-                canonical.get((m.file_a, m.col_a))
-                or canonical.get((m.file_b, m.col_b))
-                or m.suggested_name
-            )
-            console.print("[dim](type a name, Enter to keep suggestion, or 'skip')[/dim]")
-            answer = Prompt.ask("  Canonical target name", default=default_name).strip()
-
-            if answer.lower() == "skip":
-                console.print("  [dim]→ skipped[/dim]\n")
-                continue
-
-            canonical[(m.file_a, m.col_a)] = answer
-            canonical[(m.file_b, m.col_b)] = answer
-            console.print(f"  [green]→ target: {answer}[/green]\n")
-
-    if canonical:
-        _apply_canonical_targets(canonical, analyses, data_path)
-
-    return {f"{fl}::{cn}": t for (fl, cn), t in canonical.items()}
-
-
-def _print_ambig_panel(m, idx: int, total: int) -> None:
-    sample_a = "  ".join(f'"{v}"' for v in m.sample_a[:4]) or "(no samples)"
-    sample_b = "  ".join(f'"{v}"' for v in m.sample_b[:4]) or "(no samples)"
-    sem_a = f"[italic]{m.semantic_a}[/italic]" if m.semantic_a else "[dim]unknown[/dim]"
-    sem_b = f"[italic]{m.semantic_b}[/italic]" if m.semantic_b else "[dim]unknown[/dim]"
-
-    col_a_text = f"[bold cyan]{_short(m.file_a)}[/bold cyan]\ncol : [yellow]{m.col_a}[/yellow]\nsemantic : {sem_a}\n[dim]{sample_a}[/dim]"
-    col_b_text = f"[bold cyan]{_short(m.file_b)}[/bold cyan]\ncol : [yellow]{m.col_b}[/yellow]\nsemantic : {sem_b}\n[dim]{sample_b}[/dim]"
-
-    console.print(Panel(
-        Columns([col_a_text, "  ←→  ", col_b_text], equal=False),
-        title=f"[yellow]? Ambiguous {idx}/{total}[/yellow]  score={m.score:.0%}",
-        border_style="yellow",
+    print(Panel.fit(
+        "[bold cyan]🔍 cross-matching — interactive review [/bold cyan]",
         padding=(1, 2),
     ))
+    print()
+
+    all_analyses = [a for group in result.groups for a in group]
+    if len(all_analyses) < 2:
+        console.print("[yellow]need at least 2 files for cross-matching[/yellow]")
+        return
+
+    console.print(f"analyzing {len(all_analyses)} file(s)…\n")
+    matches = cross_match_analyses(all_analyses)
+
+    if not matches:
+        console.print("[dim]no semantic links found between files[/dim]\n")
+        return
+
+    groups = group_matches(matches, all_analyses)
+    console.print(f"[bold]{len(groups)} column group(s) detected[/bold]\n")
+
+    canonical: dict[tuple[str, str], str] = {}
+
+    for idx, group in enumerate(groups, 1):
+        _print_column_group(group, idx, len(groups))
+
+        if group.kind == "auto":
+            console.print(f"  suggested name: [bold green]{group.suggested_name}[/bold green]")
+            answer = Prompt.ask(
+                "  target name",
+                default=group.suggested_name,
+            ).strip()
+        else:
+            console.print(f"  suggested name: [bold yellow]{group.suggested_name}[/bold yellow]")
+            answer = Prompt.ask(
+                "  target name (or 'skip')",
+                default=group.suggested_name,
+            ).strip()
+
+        if answer.lower() == "skip":
+            console.print("  [dim]→ skipped[/dim]\n")
+            continue
+
+        for member in group.members:
+            canonical[(member.file_label, member.col_name)] = answer
+        console.print(f"  [green]→ target: {answer}[/green]\n")
+
+    if not canonical:
+        console.print("[dim]nothing to update[/dim]")
+        return
+
+    _apply_canonical_targets(canonical, all_analyses, data_path)
+    _print_cross_match_summary(canonical, groups)
 
 
-def _apply_canonical_targets(canonical: dict, analyses: list, data_path: Path) -> None:
+def _print_column_group(group, idx: int, total: int):
+    kind_label = "[green]AUTO[/green]" if group.kind == "auto" else "[yellow]AMBIGUOUS[/yellow]"
+    console.print(f"[bold]group {idx}/{total}[/bold]  {kind_label}  score ≥ {group.min_score:.0%}")
+
+    tbl = Table(box=None, show_header=True, header_style="bold dim", padding=(0, 2))
+    tbl.add_column("file")
+    tbl.add_column("column")
+    tbl.add_column("semantic")
+    tbl.add_column("examples", style="dim")
+
+    for member in group.members:
+        sem = f"[green]{member.semantic}[/green]" if member.semantic else "—"
+        examples = "  ".join(f'"{v}"' for v in member.sample[:4])
+        tbl.add_row(
+            f"[cyan]{_short(member.file_label)}[/cyan]",
+            f"[yellow]{member.col_name}[/yellow]",
+            sem,
+            examples,
+        )
+
+    console.print(tbl)
+
+
+def _apply_canonical_targets(canonical: dict, analyses: list, data_path: Path):
     schrod_dir = data_path / ".schrod"
     if not schrod_dir.exists():
         return
@@ -165,16 +165,26 @@ def _apply_canonical_targets(canonical: dict, analyses: list, data_path: Path) -
                 data["field_mapping"] = field_mapping
                 with open(yaml_path, "w", encoding="utf-8") as f:
                     yaml.dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-                console.print(f"[green]✓[/green] updated targets in [cyan]{yaml_path.name}[/cyan]")
+                console.print(f"[green]✓[/green] updated [cyan]{yaml_path.name}[/cyan]")
         except Exception as e:
             console.print(f"[red]error updating {yaml_path.name}: {e}[/red]")
 
     console.print()
 
 
+def _print_cross_match_summary(canonical: dict, groups):
+    named = len(set(canonical.values()))
+    total_cols = len(canonical)
+    print(f"\n[bold green] cross-matching finished [/bold green]")
+    print(f"  {named} canonical field(s) assigned to {total_cols} column(s)")
+    print(f"  YAML targets updated")
+
+
 def _short(path_str: str, max_len: int = 30) -> str:
     return path_str if len(path_str) <= max_len else "…" + path_str[-(max_len - 1):]
 
+
+# ─── standard interactive config (unchanged) ───
 
 def _print_groups_summary(groups: List[List[Any]]):
     table = Table(title="similar files", box=None)

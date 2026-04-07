@@ -46,8 +46,8 @@ def cli():
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
 @click.option(
     "--cross-match/--no-cross-match",
-    default=True,
-    help="Detect semantically similar columns across files (default: on).",
+    default=False,
+    help="Detect semantically similar columns across files.",
 )
 def cmd_dryrun(data_path: Path, config_path: Optional[Path], cross_match: bool):
     console.rule("[bold]schrodinger — dry-run[/bold]")
@@ -239,8 +239,8 @@ def cmd_ingest(
 @click.argument("data_path", type=click.Path(exists=True, path_type=Path))
 @click.option(
     "--cross-match/--no-cross-match",
-    default=True,
-    help="Detect semantically similar columns across files (default: on).",
+    default=False,
+    help="Detect semantically similar columns across files.",
 )
 def cmd_configure(data_path: Path, cross_match: bool):
     """Configure interactivement les YAML après dry-run."""
