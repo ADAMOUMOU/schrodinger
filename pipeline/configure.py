@@ -299,9 +299,17 @@ def _print_visual_parsing_preview(group: List[Any]):
         for row_idx in range(2):
             if len(analysis.columns) == 0:
                 continue
-            if row_idx >= len(analysis.columns[0].sample_values):
+            
+            row = []
+            for col in analysis.columns:
+                if row_idx < len(col.sample_values):
+                    row.append(col.sample_values[row_idx])
+                else:
+                    row.append("")
+                    
+            if not any(row):
                 continue
-            row = [col.sample_values[row_idx] for col in analysis.columns]
+                
             samples.append((analysis.entry.path.name, row))
 
     if not group[0].columns:
