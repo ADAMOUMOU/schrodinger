@@ -55,7 +55,7 @@ def _interactive_cross_match(result: DryRunResult, data_path: Path):
     )
 
     print(Panel.fit(
-        "[bold cyan]🔍 cross-matching — interactive review [/bold cyan]",
+        "[bold cyan] starting interactiv review [/bold cyan]",
         padding=(1, 2),
     ))
     print()

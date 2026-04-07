@@ -9,8 +9,8 @@ from typing import Optional, TYPE_CHECKING
 if TYPE_CHECKING:
     from pipeline.dryrun import FileAnalysis, ColumnInfo
 
-AUTO_THRESHOLD  = 0.88
-AMBIG_THRESHOLD = 0.58
+AUTO_THRESHOLD  = 0.85
+AMBIG_THRESHOLD = 0.60
 FINGERPRINT_SAMPLE = 500
 
 SEMANTICS = [
@@ -140,16 +140,16 @@ def _normalised_entropy(values: list[str]) -> float:
 def compute_similarity(fp_a: ColumnFingerprint, fp_b: ColumnFingerprint) -> float:
     a, b = fp_a.vector, fp_b.vector
     weights = (
-        [2.5] * len(_PATTERN_PROBES)
-        + [3.0] * len(SEMANTICS)
-        + [0.8, 0.6, 0.5, 0.3, 1.5, 1.2]
+        [3.0] * len(_PATTERN_PROBES)
+        + [4.0] * len(SEMANTICS)
+        + [0.8, 0.6, 1.0, 0.5, 1.5, 1.2]
     )
-    dot   = sum(w * ai * bi for w, ai, bi in zip(weights, a, b))
-    mag_a = math.sqrt(sum(w * ai * ai for w, ai in zip(weights, a)))
-    mag_b = math.sqrt(sum(w * bi * bi for w, bi in zip(weights, b)))
-    if mag_a == 0 or mag_b == 0:
+    intersection = sum(w * min(ai, bi) for w, ai, bi in zip(weights, a, b))
+    union_val = sum(w * max(ai, bi) for w, ai, bi in zip(weights, a, b))
+    
+    if union_val == 0:
         return 0.0
-    return min(dot / (mag_a * mag_b), 1.0)
+    return min(intersection / union_val, 1.0)
 
 
 def cross_match_analyses(analyses: "list[FileAnalysis]") -> list[SemanticMatch]:
