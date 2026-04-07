@@ -44,7 +44,12 @@ def cli():
 @cli.command("dry-run")
 @click.argument("data_path", type=click.Path(exists=True, file_okay=False, path_type=Path))
 @click.option("--config", "config_path", type=click.Path(path_type=Path), default=None)
-def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
+@click.option(
+    "--cross-match/--no-cross-match",
+    default=True,
+    help="Detect semantically similar columns across files (default: on).",
+)
+def cmd_dryrun(data_path: Path, config_path: Optional[Path], cross_match: bool):
     console.rule("[bold]schrodinger — dry-run[/bold]")
     console.print(f"analyzing [cyan]{data_path}[/cyan]...\n")
 
@@ -119,7 +124,7 @@ def cmd_dryrun(data_path: Path, config_path: Optional[Path]):
 
     console.print()
     if Confirm.ask("start interactive configuration?", default=True):
-        interactive_configure(result, data_path)
+        interactive_configure(result, data_path, cross_match=cross_match)
 
 
 def _print_columns_summary(analysis: dryrun.FileAnalysis) -> None:
@@ -232,10 +237,15 @@ def cmd_ingest(
 
 @cli.command("configure")
 @click.argument("data_path", type=click.Path(exists=True, path_type=Path))
-def cmd_configure(data_path: Path):
+@click.option(
+    "--cross-match/--no-cross-match",
+    default=True,
+    help="Detect semantically similar columns across files (default: on).",
+)
+def cmd_configure(data_path: Path, cross_match: bool):
     """Configure interactivement les YAML après dry-run."""
     result = run_dryrun(data_path, interactive=False)
-    interactive_configure(result, data_path)
+    interactive_configure(result, data_path, cross_match=cross_match)
 
 
 

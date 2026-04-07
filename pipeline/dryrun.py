@@ -17,8 +17,9 @@ from pipeline.detectors import detect, FileProfile
 
 
 SAMPLE_ROWS = 5
-INFER_ROWS = 200
+INFER_ROWS = 500
 RAW_PATTERN_SAMPLE = 300
+CROSS_MATCH_SAMPLE = 500
 
 SEMANTIC_HINTS = {
     "email": ["email", "mail", "courriel", "mél", "e-mail"],
@@ -279,7 +280,7 @@ def _infer_column(name: str, source_column: Optional[int], values: list[str]) ->
     has_nulls = len(non_null) < len(values)
     semantic, confidence = _infer_semantic(name, non_null)
     inferred_type = _infer_type(non_null)
-    sample = [v for v in non_null[:SAMPLE_ROWS]]
+    sample = [v for v in non_null[:CROSS_MATCH_SAMPLE]]
 
     return ColumnInfo(
         name=name,
@@ -789,7 +790,7 @@ def _build_yaml_content(ref: FileAnalysis, all_analyses: list[FileAnalysis], exi
 
         if col.sample_values:
             lines += ["    # Exemples :"]
-            for ex in col.sample_values[:3]:
+            for ex in col.sample_values[:SAMPLE_ROWS]:
                 safe = str(ex).replace("\n", " ")[:100]
                 lines += [f"    # - {safe}"]
 

@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pipeline.dryrun import FileAnalysis, ColumnInfo
+
+AUTO_THRESHOLD  = 0.88
+AMBIG_THRESHOLD = 0.58
+FINGERPRINT_SAMPLE = 500
+
+SEMANTICS = [
+    "email", "phone", "password", "address", "username",
+    "ip", "url", "name", "country", "gender", "status", "date",
+]
+
+_PATTERN_PROBES = [
+    ("email",    re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")),
+    ("url",      re.compile(r"^https?://")),
+    ("ip",       re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")),
+    ("phone",    re.compile(r"^[\+\d][\d\s()\-\.]{5,}$")),
+    ("hash_hex", re.compile(r"^[a-f0-9]{32,128}$")),
+    ("bcrypt",   re.compile(r"^\$2[aby]\$")),
+    ("date",     re.compile(r"^\d{1,4}[-/\.]\d{1,2}[-/\.]\d{1,4}")),
+    ("integer",  re.compile(r"^\-?\d+$")),
+    ("float",    re.compile(r"^\-?\d+[,\.]\d+$")),
+    ("alpha",    re.compile(r"^[A-Za-zÀ-ÿ\s\-\']+$")),
+    ("alnum",    re.compile(r"^[A-Za-z0-9\s\-\_\.]+$")),
+]
+
+_DIM = len(_PATTERN_PROBES) + len(SEMANTICS) + 6
+
+
+@dataclass
+class ColumnFingerprint:
+    col_name:   str
+    file_label: str
+    vector:     list[float]
+    sample:     list[str]
+    semantic:   Optional[str] = None
+    confidence: float = 0.0
+
+
+@dataclass
+class SemanticMatch:
+    file_a:         str
+    col_a:          str
+    file_b:         str
+    col_b:          str
+    score:          float
+    kind:           str
+    suggested_name: str
+    sample_a:       list[str] = field(default_factory=list)
+    sample_b:       list[str] = field(default_factory=list)
+    semantic_a:     Optional[str] = None
+    semantic_b:     Optional[str] = None
+
+
+def build_fingerprint(
+    col_name:   str,
+    file_label: str,
+    values:     list[str],
+    semantic:   Optional[str] = None,
+    sem_conf:   float = 0.0,
+) -> ColumnFingerprint:
+    non_null = [v for v in values if v not in ("", None)]
+    n = len(non_null) or 1
+    vec: list[float] = []
+
+    for _, pat in _PATTERN_PROBES:
+        hits = sum(1 for v in non_null if pat.search(v))
+        vec.append(hits / n)
+
+    for sem in SEMANTICS:
+        vec.append(sem_conf if sem == semantic and sem_conf > 0 else 0.0)
+
+    lengths  = [len(v) for v in non_null]
+    mean_len = sum(lengths) / n
+    variance = sum((l - mean_len) ** 2 for l in lengths) / n
+    vec.append(min(mean_len / 200.0, 1.0))
+    vec.append(min(math.sqrt(variance) / 100.0, 1.0))
+
+    vec.append(_normalised_entropy(non_null))
+    vec.append(1.0 - (len(non_null) / (len(values) or 1)))
+    vec.append(1.0 if any("@" in v for v in non_null[:100]) else 0.0)
+    vec.append(1.0 if any(v.startswith("+") for v in non_null[:100]) else 0.0)
+
+    seen: list[str] = []
+    for v in non_null:
+        sv = str(v).strip()[:60]
+        if sv and sv not in seen:
+            seen.append(sv)
+        if len(seen) >= 5:
+            break
+
+    return ColumnFingerprint(
+        col_name=col_name,
+        file_label=file_label,
+        vector=vec,
+        sample=seen,
+        semantic=semantic,
+        confidence=sem_conf,
+    )
+
+
+def _normalised_entropy(values: list[str]) -> float:
+    if not values:
+        return 0.0
+    freq: dict[str, int] = {}
+    for v in values[:FINGERPRINT_SAMPLE]:
+        freq[v] = freq.get(v, 0) + 1
+    total = sum(freq.values())
+    if total == 0:
+        return 0.0
+    entropy = -sum((c / total) * math.log2(c / total) for c in freq.values() if c > 0)
+    max_e = math.log2(total) if total > 1 else 1.0
+    return min(entropy / max_e, 1.0)
+
+
+def compute_similarity(fp_a: ColumnFingerprint, fp_b: ColumnFingerprint) -> float:
+    a, b = fp_a.vector, fp_b.vector
+    weights = (
+        [2.5] * len(_PATTERN_PROBES)
+        + [3.0] * len(SEMANTICS)
+        + [0.8, 0.6, 0.5, 0.3, 1.5, 1.2]
+    )
+    dot   = sum(w * ai * bi for w, ai, bi in zip(weights, a, b))
+    mag_a = math.sqrt(sum(w * ai * ai for w, ai in zip(weights, a)))
+    mag_b = math.sqrt(sum(w * bi * bi for w, bi in zip(weights, b)))
+    if mag_a == 0 or mag_b == 0:
+        return 0.0
+    return min(dot / (mag_a * mag_b), 1.0)
+
+
+def cross_match_analyses(analyses: "list[FileAnalysis]") -> list[SemanticMatch]:
+    fps: list[ColumnFingerprint] = []
+    for analysis in analyses:
+        label = analysis.entry.display_path
+        for col in analysis.columns:
+            fps.append(build_fingerprint(
+                col_name=col.name,
+                file_label=label,
+                values=col.sample_values,
+                semantic=col.inferred_semantic,
+                sem_conf=col.semantic_confidence,
+            ))
+
+    matches: list[SemanticMatch] = []
+    seen: set[frozenset] = set()
+
+    for i, fp_a in enumerate(fps):
+        for j, fp_b in enumerate(fps):
+            if j <= i or fp_a.file_label == fp_b.file_label:
+                continue
+            pair_key = frozenset({(fp_a.file_label, fp_a.col_name),
+                                   (fp_b.file_label, fp_b.col_name)})
+            if pair_key in seen:
+                continue
+            seen.add(pair_key)
+
+            score = compute_similarity(fp_a, fp_b)
+            if score < AMBIG_THRESHOLD:
+                continue
+
+            matches.append(SemanticMatch(
+                file_a=fp_a.file_label,
+                col_a=fp_a.col_name,
+                file_b=fp_b.file_label,
+                col_b=fp_b.col_name,
+                score=score,
+                kind="auto" if score >= AUTO_THRESHOLD else "ambiguous",
+                suggested_name=_suggest_canonical_name(fp_a, fp_b),
+                sample_a=fp_a.sample,
+                sample_b=fp_b.sample,
+                semantic_a=fp_a.semantic,
+                semantic_b=fp_b.semantic,
+            ))
+
+    matches.sort(key=lambda m: m.score, reverse=True)
+    return matches
+
+
+def _suggest_canonical_name(fp_a: ColumnFingerprint, fp_b: ColumnFingerprint) -> str:
+    if fp_a.semantic and fp_a.confidence >= 0.8:
+        return fp_a.semantic
+    if fp_b.semantic and fp_b.confidence >= 0.8:
+        return fp_b.semantic
+
+    def _score(name: str) -> int:
+        return 0 if re.match(r"^(col_|part_|field_|_)\d+$", name.lower()) else len(name)
+
+    return fp_b.col_name if _score(fp_b.col_name) > _score(fp_a.col_name) else fp_a.col_name
