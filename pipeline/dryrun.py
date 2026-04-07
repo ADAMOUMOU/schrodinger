@@ -494,7 +494,7 @@ def _auto_detect_raw_pattern(lines: list[str]) -> Optional[dict]:
     if not lines:
         return None
 
-    candidates = [":", ";", "|", "\t", ","]
+    candidates = [",", "\t", ";", "|", ":"]
     best = None
 
     for delim in candidates:
@@ -588,9 +588,13 @@ def _score_delimiter_candidate(lines: list[str], delim: str) -> Optional[dict]:
     counts = []
 
     for line in lines[:RAW_PATTERN_SAMPLE]:
-        if delim not in line:
+        test_line = line
+        if delim == ":":
+            test_line = test_line.replace("https://", "https//").replace("http://", "http//")
+            
+        if delim not in test_line:
             continue
-        count = line.count(delim)
+        count = test_line.count(delim)
         if count < 1:
             continue
         counts.append(count)
@@ -613,7 +617,15 @@ def _score_delimiter_candidate(lines: list[str], delim: str) -> Optional[dict]:
 
     parsed_rows = []
     for line in lines[:RAW_PATTERN_SAMPLE]:
-        parts = line.split(delim, common_count)
+        test_line = line
+        if delim == ":":
+            test_line = test_line.replace("https://", "https//").replace("http://", "http//")
+        parts = test_line.split(delim, common_count)
+        
+        # Restore the // to : for URLs if we split by colon and masked it
+        if delim == ":":
+            parts = [p.replace("https//", "https://").replace("http//", "http://") for p in parts]
+            
         if len(parts) < columns_count:
             parts += [""] * (columns_count - len(parts))
         elif len(parts) > columns_count:
@@ -876,9 +888,11 @@ def _looks_like_name(v: str) -> bool:
 
 def _looks_like_country_or_location(v: str) -> bool:
     s = v.strip()
-    if not s:
+    if not s or len(s) > 50:
         return False
-    if re.match(r"^https?://", s):
+    if re.match(r"^https?://", s) or "//www." in s:
+        return False
+    if re.search(r"\d{3,}", s) or s.count(",") > 2:
         return False
     if "," in s:
         return True

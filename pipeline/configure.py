@@ -219,41 +219,161 @@ def _configure_defaults(data_path: Path) -> Dict[str, str]:
 
 def _process_group(group: List[Any], group_num: int, total_groups: int, defaults: Dict[str, str]) -> bool:
     first = group[0]
-    print(f"\n[bold cyan]group {group_num}/{total_groups}[/bold cyan] ({len(group)} files)")
-    _print_group_preview(first)
+    console.print(f"\n[bold cyan]=== Group {group_num}/{total_groups} ===[/bold cyan] ({len(group)} files structurally identical)")
+    
+    _print_visual_parsing_preview(group)
+    
+    console.print("[bold]Action for this group:[/bold]")
+    console.print("  [green]\\[a] accept & map targets[/green] (type comma-separated targets like 'firstname, lastname, status')")
+    console.print("  [yellow]\\[b] batch default[/yellow]    (accept as-is and save immediately)")
+    console.print("  [blue]\\[e] edit per file[/blue]    (go through each YAML manually)")
+    console.print("  [red]\\[p] bad parsing[/red]      (the delimiter or parser is wrong, let me fix it)")
+    console.print("  [dim]\\[s] skip[/dim]             (ignore this group for now)")
 
-    action = Prompt.ask("\naction", choices=["e", "b", "s", "n"], default="e")
+    action = Prompt.ask("\naction", choices=["a", "b", "e", "p", "s"], default="a")
 
     if action == "s":
-        print("[yellow] group skipped [/yellow]")
+        console.print("[yellow] group skipped [/yellow]")
         return False
-    if action == "n":
+        
+    if action == "p":
+        new_delim = Prompt.ask("Enter the correct delimiter (e.g. ',', ';', '|', '\\t', or type 'skip')").strip()
+        if new_delim.lower() == 'skip':
+            return False
+            
+        dataset = Prompt.ask("dataset", default=defaults["dataset"])
+        index   = Prompt.ask("target index", default=defaults["target_index"])
+        
+        for analysis in group:
+            yaml_path = generate_yaml([analysis], first.entry.path.parent)
+            _force_yaml_parser(yaml_path, new_delim, dataset, index, defaults["dedup_fields"])
+        console.print(f"[green] {len(group)} YAML files updated with custom delimiter '{new_delim}'! Please re-run the dryrun to see changes.[/green]")
+        return False
+        
+    if action == "a":
+        cols_count = len(first.columns)
+        console.print(f"\n[dim]Note: There are {cols_count} columns to map.[/dim]")
+        
+        suggestions = []
+        for col in first.columns:
+            suggestions.append(col.inferred_semantic if col.inferred_semantic else col.name)
+            
+        console.print(f"Suggestion: [dim]{', '.join(suggestions)}[/dim]")
+        user_input = Prompt.ask("Targets (comma-separated, leave blank to skip a column)")
+        
+        targets = [t.strip() for t in user_input.split(",")]
+        while len(targets) < cols_count:
+            targets.append("")
+            
+        dataset = Prompt.ask("dataset", default=defaults["dataset"])
+        index   = Prompt.ask("target index", default=defaults["target_index"])
+        
+        for analysis in group:
+            yaml_path = generate_yaml([analysis], first.entry.path.parent)
+            _batch_update_yaml_with_targets(yaml_path, dataset, index, defaults["dedup_fields"], first.columns, targets)
+        
+        console.print(f"[green] {len(group)} YAML files mapped automatically! [/green]")
         return True
+
     if action == "b":
         dataset = Prompt.ask("dataset", default=defaults["dataset"])
         index   = Prompt.ask("target index", default=defaults["target_index"])
         for analysis in group:
             yaml_path = generate_yaml([analysis], first.entry.path.parent)
             _batch_update_yaml(yaml_path, dataset, index, defaults["dedup_fields"])
-        print(f"[green] {len(group)} YAML files updated in batch [/green]")
+        console.print(f"[green] {len(group)} YAML files updated in batch [/green]")
         return True
 
     for analysis in group:
         yaml_path = generate_yaml([analysis], first.entry.path.parent)
-        print(f"\n  {yaml_path.name}")
+        console.print(f"\n  {yaml_path.name}")
         if Confirm.ask("edit this YAML?", default=True):
             _edit_yaml_interactive(yaml_path, defaults)
     return True
 
 
-def _print_group_preview(analysis: Any):
-    table = Table(show_header=False, box=None, padding=(0, 1))
-    table.add_column("key columns", style="magenta")
-    table.add_column("type/semantic", style="green")
-    for col in analysis.columns[:8]:
-        sem = f"{col.inferred_semantic} ({col.semantic_confidence:.0%})" if col.inferred_semantic else "—"
-        table.add_row(col.name, f"{col.inferred_type}/{sem}")
-    print(table)
+def _print_visual_parsing_preview(group: List[Any]):
+    samples = []
+    for analysis in group[:3]:
+        for row_idx in range(2):
+            if len(analysis.columns) == 0:
+                continue
+            if row_idx >= len(analysis.columns[0].sample_values):
+                continue
+            row = [col.sample_values[row_idx] for col in analysis.columns]
+            samples.append((analysis.entry.path.name, row))
+
+    COLORS = ["cyan", "yellow", "magenta", "green", "red", "blue", "bright_cyan", "bright_magenta"]
+    
+    if not group[0].columns:
+        return
+        
+    header_parts = []
+    for i, col in enumerate(group[0].columns):
+        c = COLORS[i % len(COLORS)]
+        header_parts.append(f"[{c}][bold]{col.name}[/bold][/{c}]")
+    console.print("  [dim]columns:[/dim] " + " | ".join(header_parts))
+    console.print()
+    
+    for file_name, row in samples:
+        row_parts = []
+        for i, val in enumerate(row):
+            c = COLORS[i % len(COLORS)]
+            safe_val = str(val).replace("\n", " ")[:40]
+            # Escape rich brackets
+            safe_val = safe_val.replace("[", "\\[")
+            row_parts.append(f"[{c}]{safe_val}[/{c}]")
+        console.print(f"  [dim]{_short(file_name, 15)}[/dim]  " + " | ".join(row_parts))
+    console.print()
+
+
+def _force_yaml_parser(yaml_path: Path, delimiter: str, dataset: str, index: str, dedup_fields: List[str]):
+    import yaml
+    try:
+        with open(yaml_path, 'r', encoding='utf-8') as f:
+            data = yaml.safe_load(f) or {}
+            
+        data['dataset'] = dataset
+        data['target_index'] = index
+        data['dedup_fields'] = dedup_fields
+        
+        if delimiter == "\\t":
+            delimiter = "\t"
+            
+        data["raw_parser"] = {
+            "mode": "csv" if delimiter in [",", ";", "\t", "|"] else "delimiter",
+            "delimiter": delimiter,
+            "source_field": "line"
+        }
+        with open(yaml_path, 'w', encoding='utf-8') as f:
+            yaml.dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    except Exception as e:
+        console.print(f"[red]error updating {yaml_path}: {e}[/red]")
+
+
+def _batch_update_yaml_with_targets(yaml_path: Path, dataset: str, index: str, dedup_fields: List[str], columns: List[Any], targets: List[str]):
+    import yaml
+    try:
+        with open(yaml_path, 'r', encoding='utf-8') as f:
+            data = yaml.safe_load(f) or {}
+            
+        data['dataset'] = dataset
+        data['target_index'] = index
+        data['dedup_fields'] = dedup_fields
+        
+        mapping = data.get("field_mapping", {})
+        for col, target in zip(columns, targets):
+            if col.name not in mapping:
+                mapping[col.name] = {"target": col.name}
+            if target:
+                mapping[col.name]["target"] = target
+                
+        data["field_mapping"] = mapping
+        
+        with open(yaml_path, 'w', encoding='utf-8') as f:
+            yaml.dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    except Exception as e:
+        console.print(f"[red]error updating {yaml_path}: {e}[/red]")
 
 
 def _batch_update_yaml(yaml_path: Path, dataset: str, index: str, dedup_fields: List[str]):
