@@ -17,8 +17,8 @@ from pipeline.detectors import detect, FileProfile
 
 
 SAMPLE_ROWS = 5
-INFER_ROWS = 500
-RAW_PATTERN_SAMPLE = 300
+INFER_ROWS = 3000
+RAW_PATTERN_SAMPLE = 500
 CROSS_MATCH_SAMPLE = 500
 
 SEMANTIC_HINTS = {
@@ -276,7 +276,12 @@ def _extract_txt_lite(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo],
 
 
 def _infer_column(name: str, source_column: Optional[int], values: list[str]) -> ColumnInfo:
-    non_null = [v for v in values if v not in ("", None)]
+    def _is_null(v: str) -> bool:
+        if v is None: return True
+        s = str(v).strip().lower()
+        return s in ("", "-", "null", "n/a", "na", "\\n", "nan")
+
+    non_null = [v for v in values if not _is_null(v)]
     has_nulls = len(non_null) < len(values)
     semantic, confidence = _infer_semantic(name, non_null)
     inferred_type = _infer_type(non_null)

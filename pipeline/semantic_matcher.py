@@ -75,9 +75,16 @@ def build_fingerprint(
     values:     list[str],
     semantic:   Optional[str] = None,
     sem_conf:   float = 0.0,
-) -> ColumnFingerprint:
-    non_null = [v for v in values if v not in ("", None)]
-    n = len(non_null) or 1
+) -> Optional[ColumnFingerprint]:
+    def _is_null(v: str) -> bool:
+        if v is None: return True
+        return str(v).strip().lower() in ("", "-", "null", "n/a", "na", "\\n", "nan")
+
+    non_null = [v for v in values if not _is_null(v)]
+    if len(non_null) < 5:
+        return None
+    
+    n = len(non_null)
     vec: list[float] = []
 
     for _, pat in _PATTERN_PROBES:
@@ -150,13 +157,15 @@ def cross_match_analyses(analyses: "list[FileAnalysis]") -> list[SemanticMatch]:
     for analysis in analyses:
         label = analysis.entry.display_path
         for col in analysis.columns:
-            fps.append(build_fingerprint(
+            fp = build_fingerprint(
                 col_name=col.name,
                 file_label=label,
                 values=col.sample_values,
                 semantic=col.inferred_semantic,
                 sem_conf=col.semantic_confidence,
-            ))
+            )
+            if fp is not None:
+                fps.append(fp)
 
     matches: list[SemanticMatch] = []
     seen: set[frozenset] = set()
@@ -205,13 +214,15 @@ def group_matches(
     for analysis in analyses:
         label = analysis.entry.display_path
         for col in analysis.columns:
-            fps_by_key[(label, col.name)] = build_fingerprint(
+            fp = build_fingerprint(
                 col_name=col.name,
                 file_label=label,
                 values=col.sample_values,
                 semantic=col.inferred_semantic,
                 sem_conf=col.semantic_confidence,
             )
+            if fp is not None:
+                fps_by_key[(label, col.name)] = fp
 
     parent: dict[tuple[str, str], tuple[str, str]] = {}
 
