@@ -293,6 +293,7 @@ def _process_group(group: List[Any], group_num: int, total_groups: int, defaults
 
 
 def _print_visual_parsing_preview(group: List[Any]):
+    import colorsys
     samples = []
     for analysis in group[:3]:
         for row_idx in range(2):
@@ -303,14 +304,22 @@ def _print_visual_parsing_preview(group: List[Any]):
             row = [col.sample_values[row_idx] for col in analysis.columns]
             samples.append((analysis.entry.path.name, row))
 
-    COLORS = ["cyan", "yellow", "magenta", "green", "red", "blue", "bright_cyan", "bright_magenta"]
-    
     if not group[0].columns:
         return
+
+    cols_count = len(group[0].columns)
+    colors = []
+    if cols_count <= 1:
+        colors = ["#4da6ff"]
+    else:
+        for i in range(cols_count):
+            hue = i / cols_count
+            r, g, b = colorsys.hsv_to_rgb(hue, 0.50, 0.95)
+            colors.append(f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}")
         
     header_parts = []
     for i, col in enumerate(group[0].columns):
-        c = COLORS[i % len(COLORS)]
+        c = colors[i]
         header_parts.append(f"[{c}][bold]{col.name}[/bold][/{c}]")
     console.print("  [dim]columns:[/dim] " + " | ".join(header_parts))
     console.print()
@@ -318,7 +327,7 @@ def _print_visual_parsing_preview(group: List[Any]):
     for file_name, row in samples:
         row_parts = []
         for i, val in enumerate(row):
-            c = COLORS[i % len(COLORS)]
+            c = colors[i]
             safe_val = str(val).replace("\n", " ")[:40]
             # Escape rich brackets
             safe_val = safe_val.replace("[", "\\[")
