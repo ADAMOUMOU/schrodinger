@@ -7,7 +7,7 @@ from typing import Optional
 
 from elasticsearch import Elasticsearch, NotFoundError
 
-INDEX = "_sources"
+INDEX = "schrodinger_sources"
 
 MAPPING = {
     "mappings": {
