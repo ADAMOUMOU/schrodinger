@@ -549,12 +549,18 @@ def _score_csv_candidate(lines: list[str], delim: str) -> Optional[dict]:
     lengths = []
     quote_lines = 0
     broken = 0
+    starts_with_delim = []  # Track if rows start with the delimiter
 
     for line in lines[:RAW_PATTERN_SAMPLE]:
         if delim not in line:
             continue
         if '"' in line:
             quote_lines += 1
+        
+        # Track whether this line starts with the delimiter
+        stripped_line = line.lstrip()
+        starts_with_delim.append(stripped_line.startswith(delim))
+        
         try:
             row = next(csv.reader([line], delimiter=delim, quotechar='"'))
         except Exception:
@@ -568,13 +574,56 @@ def _score_csv_candidate(lines: list[str], delim: str) -> Optional[dict]:
     if len(parsed_rows) < max(10, int(len(lines[:RAW_PATTERN_SAMPLE]) * 0.4)):
         return None
 
+    # CRITICAL FIX: Check if some rows start with delimiter and others don't
+    # This indicates misaligned data (header vs data row mismatch)
+    misalignment_penalty = 0.0
+    if starts_with_delim:
+        starts_count = sum(1 for x in starts_with_delim if x)
+        # If we have a mix (some start with delim, some don't), this is suspicious
+        if 0 < starts_count < len(starts_with_delim):
+            # Mixed pattern detected - this will cause column misalignment
+            # Apply heavy penalty proportional to the mix ratio
+            mix_ratio = min(starts_count, len(starts_with_delim) - starts_count) / len(starts_with_delim)
+            if mix_ratio > 0.05:  # More than 5% mixed - strong signal of misalignment
+                misalignment_penalty = 0.6 + (0.3 * mix_ratio)  # Very heavy penalty (0.6 to 0.9)
+
     common_len, common_freq = Counter(lengths).most_common(1)[0]
     stability = common_freq / len(lengths)
     coverage = len(parsed_rows) / min(len(lines), RAW_PATTERN_SAMPLE)
     quote_bonus = 0.12 if quote_lines > 0 else 0.0
     break_penalty = 0.2 if broken > 0 else 0.0
+    
+    # Additional penalty: check if column positions have inconsistent content
+    # (e.g., column 0 is sometimes empty, sometimes has "id")
+    alignment_check_penalty = 0.0
+    if parsed_rows and len(parsed_rows) >= 4:
+        sample_rows = parsed_rows[:min(20, len(parsed_rows))]
+        width = len(sample_rows[0])
+        inconsistent_cols = 0
+        
+        for col_idx in range(width):
+            col_values = [row[col_idx].strip() if col_idx < len(row) else "" for row in sample_rows]
+            has_empty = any(v == "" for v in col_values)
+            has_non_empty = any(v != "" for v in col_values)
+            # If a column has BOTH empty and non-empty values in alternating pattern, it's misaligned
+            if has_empty and has_non_empty:
+                # Check for alternating pattern (empty, filled, empty, filled...)
+                empty_positions = [i for i, v in enumerate(col_values) if v == ""]
+                filled_positions = [i for i, v in enumerate(col_values) if v != ""]
+                
+                # If both lists are significant, this column is inconsistently aligned
+                if len(empty_positions) >= 2 and len(filled_positions) >= 2:
+                    # Check if it's an alternating pattern (strong misalignment signal)
+                    sorted_positions = sorted(empty_positions + filled_positions)
+                    alternations = sum(1 for i in range(len(sorted_positions)-1) 
+                                     if (sorted_positions[i] in empty_positions) != (sorted_positions[i+1] in empty_positions))
+                    if alternations >= len(sorted_positions) * 0.5:  # 50%+ alternations
+                        inconsistent_cols += 1
+        
+        if inconsistent_cols >= 2:  # Multiple columns with alternating patterns
+            alignment_check_penalty = 0.5 + (0.3 * inconsistent_cols / width)
 
-    score = (coverage * 0.35) + (stability * 0.45) + quote_bonus - break_penalty
+    score = (coverage * 0.35) + (stability * 0.45) + quote_bonus - break_penalty - misalignment_penalty - alignment_check_penalty
 
     if common_len < 2 or stability < 0.75:
         return None
@@ -617,17 +666,23 @@ def _score_csv_candidate(lines: list[str], delim: str) -> Optional[dict]:
 def _score_delimiter_candidate(lines: list[str], delim: str) -> Optional[dict]:
     matches = []
     counts = []
+    starts_with_delim = []  # Track alignment consistency
 
     for line in lines[:RAW_PATTERN_SAMPLE]:
         test_line = line
         if delim == ":":
             test_line = test_line.replace("https://", "https//").replace("http://", "http//")
-            
+
         if delim not in test_line:
             continue
         count = test_line.count(delim)
         if count < 1:
             continue
+        
+        # Track if line starts with delimiter (after stripping whitespace)
+        stripped_test = test_line.lstrip()
+        starts_with_delim.append(stripped_test.startswith(delim))
+        
         counts.append(count)
         matches.append(line)
 
@@ -646,17 +701,18 @@ def _score_delimiter_candidate(lines: list[str], delim: str) -> Optional[dict]:
     if coverage < 0.85 or stability < 0.85 or columns_count < 2:
         return None
 
+    # Build parsed_rows first before checking alignment
     parsed_rows = []
     for line in lines[:RAW_PATTERN_SAMPLE]:
         test_line = line
         if delim == ":":
             test_line = test_line.replace("https://", "https//").replace("http://", "http//")
         parts = test_line.split(delim, common_count)
-        
+
         # Restore the // to : for URLs if we split by colon and masked it
         if delim == ":":
             parts = [p.replace("https//", "https://").replace("http//", "http://") for p in parts]
-            
+
         if len(parts) < columns_count:
             parts += [""] * (columns_count - len(parts))
         elif len(parts) > columns_count:
@@ -665,11 +721,43 @@ def _score_delimiter_candidate(lines: list[str], delim: str) -> Optional[dict]:
             parts = head + [tail]
         parsed_rows.append(parts)
 
+    # CRITICAL FIX: Check for mixed alignment (some rows start with delim, others don't)
+    misalignment_penalty = 0.0
+    if starts_with_delim:
+        starts_count = sum(1 for x in starts_with_delim if x)
+        mix_ratio = min(starts_count, len(starts_with_delim) - starts_count) / len(starts_with_delim)
+        if mix_ratio > 0.05:  # More than 5% mixed indicates misalignment
+            misalignment_penalty = 0.6 + (0.3 * mix_ratio)  # Heavy penalty (0.6 to 0.9)
+
+    # Additional penalty for alternating empty/filled pattern in columns
+    alignment_check_penalty = 0.0
+    if parsed_rows and len(parsed_rows) >= 4:
+        sample_rows = parsed_rows[:min(20, len(parsed_rows))]
+        width = len(sample_rows[0])
+        inconsistent_cols = 0
+
+        for col_idx in range(width):
+            col_values = [row[col_idx].strip() if col_idx < len(row) else "" for row in sample_rows]
+            has_empty = any(v == "" for v in col_values)
+            has_non_empty = any(v != "" for v in col_values)
+            if has_empty and has_non_empty:
+                empty_positions = [i for i, v in enumerate(col_values) if v == ""]
+                filled_positions = [i for i, v in enumerate(col_values) if v != ""]
+                if len(empty_positions) >= 2 and len(filled_positions) >= 2:
+                    sorted_positions = sorted(empty_positions + filled_positions)
+                    alternations = sum(1 for i in range(len(sorted_positions)-1)
+                                     if (sorted_positions[i] in empty_positions) != (sorted_positions[i+1] in empty_positions))
+                    if alternations >= len(sorted_positions) * 0.5:
+                        inconsistent_cols += 1
+
+        if inconsistent_cols >= 2:
+            alignment_check_penalty = 0.5 + (0.3 * inconsistent_cols / width)
+
     consistent_rows = [r for r in parsed_rows if len(r) == columns_count]
     if _looks_too_broken(consistent_rows):
         return None
 
-    score = (coverage * 0.45) + (stability * 0.45) - (0.08 if _contains_probable_csv(lines[:30], delim) else 0.0)
+    score = (coverage * 0.45) + (stability * 0.45) - (0.08 if _contains_probable_csv(lines[:30], delim) else 0.0) - misalignment_penalty - alignment_check_penalty
 
     columns = [f"part_{i+1}" for i in range(columns_count)]
     parsed_dicts = [dict(zip(columns, r)) for r in consistent_rows]
@@ -975,4 +1063,24 @@ def _looks_too_broken(rows: list[list[str]]) -> bool:
         empty_ratios.append(empty / len(col_vals))
 
     avg_empty = mean(empty_ratios)
-    return avg_empty > 0.80
+    
+    # CRITICAL FIX #1: Lowered threshold from 0.80 to 0.50
+    # A ratio > 0.50 means too many empty cells, indicating misalignment
+    if avg_empty > 0.50:
+        return True
+    
+    # CRITICAL FIX #2: Detect alternating empty/filled pattern
+    # This catches cases where header rows and data rows have different alignments
+    if len(rows) >= 4:
+        for col_idx in range(width):
+            col_vals = [r[col_idx].strip() if col_idx < len(r) else "" for r in rows]
+            is_empty = [v == "" for v in col_vals]
+            
+            # Count alternations: empty->filled or filled->empty
+            alternations = sum(1 for i in range(len(is_empty)-1) if is_empty[i] != is_empty[i+1])
+            
+            # If more than 40% of transitions are alternations, it's a misalignment pattern
+            if alternations >= len(is_empty) * 0.4:
+                return True
+    
+    return False
