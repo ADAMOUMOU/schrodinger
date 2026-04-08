@@ -203,7 +203,9 @@ def _extract_csv(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int]
     except StopIteration:
         return [], 0
 
-    if _looks_like_header(first_row):
+    has_header = _looks_like_header(first_row)
+    
+    if has_header:
         headers = [h.strip() or f"col_{i}" for i, h in enumerate(first_row)]
         source_columns = [None] * len(headers)
     else:
@@ -215,6 +217,36 @@ def _extract_csv(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo], int]
         rows.append(row)
         if len(rows) >= INFER_ROWS:
             break
+
+    # CRITICAL FIX: Determine the ACTUAL column count
+    # Use the MAXIMUM of header length and most common data row length
+    # This handles cases where data rows have MORE columns than the header
+    row_lengths = Counter(len(row) for row in rows)
+    most_common_data_len, _ = row_lengths.most_common(1)[0] if row_lengths else (0, 0)
+    
+    header_len = len(headers) if has_header else 0
+    actual_col_count = max(header_len, most_common_data_len)
+    
+    # If data rows consistently have MORE columns than header, extend headers
+    if most_common_data_len > header_len and most_common_data_len >= len(rows) * 0.8:
+        # Data has more columns - extend with generic names
+        for i in range(header_len, most_common_data_len):
+            headers.append(f"col_{i}")
+            source_columns.append(None)
+        actual_col_count = most_common_data_len
+
+    # CRITICAL FIX: Validate column alignment
+    # Check if ALL rows have consistent column count
+    consistent_row_count = sum(1 for row in rows if len(row) == actual_col_count)
+    consistency_ratio = consistent_row_count / len(rows) if rows else 0
+    
+    # If less than 70% of rows match the expected column count, data is misaligned
+    if consistency_ratio < 0.70:
+        # Fallback: treat as TXT (single column)
+        file_obj.seek(0)
+        lines = [line.rstrip("\n\r") for line in file_obj][:INFER_ROWS]
+        col = _infer_column(name="line", source_column=None, values=lines)
+        return [col], len(lines)
 
     columns = []
     for i, header in enumerate(headers):
@@ -574,18 +606,34 @@ def _score_csv_candidate(lines: list[str], delim: str) -> Optional[dict]:
     if len(parsed_rows) < max(10, int(len(lines[:RAW_PATTERN_SAMPLE]) * 0.4)):
         return None
 
-    # CRITICAL FIX: Check if some rows start with delimiter and others don't
-    # This indicates misaligned data (header vs data row mismatch)
+    # CRITICAL FIX: IMMEDIATE REJECTION if rows show alternating delimiter-start pattern
+    # This is the signature of misaligned data (header rows vs data rows with different structure)
+    if starts_with_delim:
+        starts_count = sum(1 for x in starts_with_delim if x)
+        total_checked = len(starts_with_delim)
+        
+        # Check if we have a mixed pattern (some start with delim, some don't)
+        if 0 < starts_count < total_checked:
+            mix_ratio = min(starts_count, total_checked - starts_count) / total_checked
+            
+            # If more than 5% of rows show mixed pattern, REJECT IMMEDIATELY
+            if mix_ratio > 0.05:
+                # Verify if it's an alternating pattern (strong misalignment signal)
+                alternations = sum(1 for i in range(len(starts_with_delim)-1) 
+                                 if starts_with_delim[i] != starts_with_delim[i+1])
+                
+                # If 30%+ of transitions are alternations, this is definitely misaligned
+                if alternations >= len(starts_with_delim) * 0.3:
+                    return None  # IMMEDIATE REJECTION
+
+    # Apply penalty for remaining cases (less severe mixed patterns)
     misalignment_penalty = 0.0
     if starts_with_delim:
         starts_count = sum(1 for x in starts_with_delim if x)
-        # If we have a mix (some start with delim, some don't), this is suspicious
         if 0 < starts_count < len(starts_with_delim):
-            # Mixed pattern detected - this will cause column misalignment
-            # Apply heavy penalty proportional to the mix ratio
             mix_ratio = min(starts_count, len(starts_with_delim) - starts_count) / len(starts_with_delim)
-            if mix_ratio > 0.05:  # More than 5% mixed - strong signal of misalignment
-                misalignment_penalty = 0.6 + (0.3 * mix_ratio)  # Very heavy penalty (0.6 to 0.9)
+            if mix_ratio > 0.05:
+                misalignment_penalty = 0.6 + (0.3 * mix_ratio)
 
     common_len, common_freq = Counter(lengths).most_common(1)[0]
     stability = common_freq / len(lengths)
@@ -721,13 +769,28 @@ def _score_delimiter_candidate(lines: list[str], delim: str) -> Optional[dict]:
             parts = head + [tail]
         parsed_rows.append(parts)
 
-    # CRITICAL FIX: Check for mixed alignment (some rows start with delim, others don't)
+    # CRITICAL FIX: IMMEDIATE REJECTION for alternating delimiter-start pattern
+    if starts_with_delim:
+        starts_count = sum(1 for x in starts_with_delim if x)
+        total_checked = len(starts_with_delim)
+        
+        if 0 < starts_count < total_checked:
+            mix_ratio = min(starts_count, total_checked - starts_count) / total_checked
+            
+            if mix_ratio > 0.05:
+                alternations = sum(1 for i in range(len(starts_with_delim)-1) 
+                                 if starts_with_delim[i] != starts_with_delim[i+1])
+                
+                if alternations >= len(starts_with_delim) * 0.3:
+                    return None  # IMMEDIATE REJECTION
+
+    # Apply penalties for remaining cases
     misalignment_penalty = 0.0
     if starts_with_delim:
         starts_count = sum(1 for x in starts_with_delim if x)
         mix_ratio = min(starts_count, len(starts_with_delim) - starts_count) / len(starts_with_delim)
-        if mix_ratio > 0.05:  # More than 5% mixed indicates misalignment
-            misalignment_penalty = 0.6 + (0.3 * mix_ratio)  # Heavy penalty (0.6 to 0.9)
+        if mix_ratio > 0.05:
+            misalignment_penalty = 0.6 + (0.3 * mix_ratio)
 
     # Additional penalty for alternating empty/filled pattern in columns
     alignment_check_penalty = 0.0
