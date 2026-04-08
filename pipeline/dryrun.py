@@ -271,6 +271,39 @@ def _extract_txt_lite(file_obj, profile: FileProfile) -> tuple[list[ColumnInfo],
             continue
         lines.append(line[:max_chars])
 
+    # if no \n after header
+    if len(lines) >= 2:
+        best_delim = ","
+        best_count = 0
+        for delim in [",", ";", "\t", "|"]:
+            c = lines[1].count(delim)
+            if c > best_count:
+                best_count = c
+                best_delim = delim
+                
+        if best_count >= 2:
+            c0 = lines[0].count(best_delim)
+            c1 = lines[1].count(best_delim)
+            c2 = lines[2].count(best_delim) if len(lines) > 2 else c1
+            target_c = max(c1, c2)
+            
+            if c0 > target_c + 2 and target_c >= 2:
+                import re
+                header_delims = c0 - target_c
+                parts = lines[0].split(best_delim)
+                
+                if len(parts) > header_delims:
+                    header_candidates = parts[:header_delims]
+                    alpha_count = sum(1 for p in header_candidates if p.replace('_', '').replace('-', '').replace(' ', '').strip().isalpha() or p.strip() == "")
+                            
+                    if alpha_count / max(1, len(header_candidates)) >= 0.6:
+                        glued_str = parts[header_delims]
+                        m = re.match(r'^([a-zA-Z_*\s]+)([\d\+].*)$', glued_str)
+                        if m:
+                            parts[header_delims] = m.group(1).rstrip()
+                            lines[0] = best_delim.join(parts[:header_delims + 1])
+                            lines.insert(1, m.group(2) + best_delim + best_delim.join(parts[header_delims + 1:]))
+
     col = _infer_column(name="line", source_column=None, values=lines)
     return [col], len(lines), lines
 
