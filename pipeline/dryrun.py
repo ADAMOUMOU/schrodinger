@@ -348,7 +348,7 @@ def _infer_column(name: str, source_column: Optional[int], values: list[str]) ->
     has_nulls = len(non_null) < len(values)
     semantic, confidence = _infer_semantic(name, non_null)
     inferred_type = _infer_type(non_null)
-    sample = [v for v in non_null[:CROSS_MATCH_SAMPLE]]
+    sample = [v if v is not None else "" for v in values[:CROSS_MATCH_SAMPLE]]
 
     return ColumnInfo(
         name=name,

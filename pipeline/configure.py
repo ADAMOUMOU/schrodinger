@@ -221,6 +221,10 @@ def _process_group(group: List[Any], group_num: int, total_groups: int, defaults
     first = group[0]
     console.print(f"\n[bold cyan]=== Group {group_num}/{total_groups} ===[/bold cyan] ({len(group)} files structurally identical)")
     
+    if not first.columns:
+        console.print("[yellow]0 columns detected in this group. Auto-skipping empty/unparseable files.[/yellow]")
+        return True
+
     _print_visual_parsing_preview(group)
     
     console.print("[bold]Action for this group:[/bold]")
@@ -295,22 +299,34 @@ def _process_group(group: List[Any], group_num: int, total_groups: int, defaults
 def _print_visual_parsing_preview(group: List[Any]):
     import colorsys
     samples = []
+    
     for analysis in group[:3]:
-        for row_idx in range(2):
-            if len(analysis.columns) == 0:
-                continue
+        if not analysis.columns:
+            continue
             
-            row = []
-            for col in analysis.columns:
-                if row_idx < len(col.sample_values):
-                    row.append(col.sample_values[row_idx])
-                else:
-                    row.append("")
+        max_rows = min([len(col.sample_values) for col in analysis.columns]) if analysis.columns else 0
+        if max_rows == 0:
+            continue
+            
+        physical_rows = []
+        for r_idx in range(max_rows):
+            physical_rows.append([str(col.sample_values[r_idx]) for col in analysis.columns])
+            
+        if any(physical_rows[0]):
+            samples.append((analysis.entry.path.name, physical_rows[0]))
+            
+        if len(physical_rows) > 1:
+            best_row = None
+            best_score = -1
+            
+            for row in physical_rows[1:15]:
+                score = sum(1 for v in row if v.strip() and v.lower() not in ("none", "null", "n/a", "-"))
+                if score > best_score:
+                    best_score = score
+                    best_row = row
                     
-            if not any(row):
-                continue
-                
-            samples.append((analysis.entry.path.name, row))
+            if best_row and any(best_row):
+                samples.append((analysis.entry.path.name, best_row))
 
     if not group[0].columns:
         return

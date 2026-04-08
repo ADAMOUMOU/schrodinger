@@ -46,6 +46,10 @@ class AppConfig:
 def load_config(path: Optional[Path] = None) -> AppConfig:
     if path is None:
         path = Path.cwd() / CONFIG_FILENAME
+        if not path.exists():
+            fallback_path = Path(__file__).resolve().parent.parent / CONFIG_FILENAME
+            if fallback_path.exists():
+                path = fallback_path
 
     if not path.exists():
         raise FileNotFoundError(
